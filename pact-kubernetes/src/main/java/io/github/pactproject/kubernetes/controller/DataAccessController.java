@@ -38,7 +38,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
-import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -54,8 +55,8 @@ public final class DataAccessController
     private final ResourceDefinitionContext resourceContext;
     private final DataAccessCompiler compiler;
     private final String finalizer;
-    private final ExecutorService eventQueue =
-            Executors.newSingleThreadExecutor(runnable -> {
+    private final ScheduledExecutorService eventQueue =
+            Executors.newSingleThreadScheduledExecutor(runnable -> {
                 Thread thread = new Thread(runnable, "pact-dataaccess-events");
                 thread.setDaemon(false);
                 return thread;
@@ -65,6 +66,7 @@ public final class DataAccessController
 
     private StateReconciler reconciler;
     private SharedIndexInformer<GenericKubernetesResource> informer;
+    private ScheduledFuture<?> periodicReconciliation;
     private boolean started;
     private boolean acceptingEvents = true;
 
@@ -151,6 +153,13 @@ public final class DataAccessController
             long syncStartNanos = System.nanoTime();
             awaitInformerSync();
             started = true;
+            if (config.reconciliationIntervalMillis() > 0) {
+                periodicReconciliation = eventQueue.scheduleWithFixedDelay(
+                        this::reconcilePeriodic, config.reconciliationIntervalMillis(),
+                        config.reconciliationIntervalMillis(), TimeUnit.MILLISECONDS);
+                log.info("Periodic DataAccess reconciliation enabled interval_ms={}",
+                        config.reconciliationIntervalMillis());
+            }
             log.info(
                     "Started DataAccess informer for {}/{}; restored applied state "
                             + "for {}/{} resource(s), informer sync took {} ms",
@@ -210,6 +219,66 @@ public final class DataAccessController
         }
         appliedResources.clear();
         appliedResources.putAll(restored);
+    }
+
+    private void reconcilePeriodic()
+    {
+        long startedNanos = System.nanoTime();
+        List<GenericKubernetesResource> resources = List.of();
+        log.info("trigger=periodic phase=source_reconcile result=started");
+        try {
+            var listed = client.genericKubernetesResources(resourceContext).inAnyNamespace().list();
+            if (listed == null || listed.getItems() == null
+                    || (listed.getMetadata() != null && !isBlank(listed.getMetadata().getContinue()))) {
+                throw new IllegalArgumentException("Incomplete DataAccess catalog; refusing periodic reconciliation");
+            }
+            resources = listed.getItems();
+            Map<ResourceKey, AppliedResource> desiredResources = new HashMap<>();
+            for (var resource : resources) {
+                if (isDeleting(resource)) continue;
+                var key = resourceKey(resource);
+                generation(resource);
+                var spec = requiredObject(resource.getAdditionalProperties().get("spec"), "spec");
+                if (desiredResources.put(key, new AppliedResource(spec, compiler.compile(List.of(spec)))) != null) {
+                    throw new IllegalArgumentException("Duplicate DataAccess in catalog: " + key);
+                }
+            }
+            desiredResources.keySet().removeIf(key -> ensureFinalizer(key) == FinalizerResult.DELETING);
+            desiredResources = resolveAllCredentials(desiredResources);
+            PactState desired = aggregate(desiredResources, false);
+            for (var resource : resources) {
+                patchStatus(resourceKey(resource), status("Applying", null, generation(resource), null, false), resource);
+            }
+            // Even empty source must reach core: a failed compensation may have
+            // retained cleanup scope while no successful declarations remain.
+            reconciler.reapply(desired);
+            appliedResources.clear();
+            appliedResources.putAll(withoutSecrets(desiredResources));
+            for (var resource : resources) {
+                var key = resourceKey(resource);
+                if (isDeleting(resource)) {
+                    removeFinalizer(key, resource.getMetadata().getUid());
+                } else if (desiredResources.containsKey(key)) {
+                    var applied = desiredResources.get(key);
+                    patchStatus(key, status("Ready", null, generation(resource), applied.spec(), true,
+                            secretVersions(applied.state())), resource);
+                }
+            }
+            log.info("trigger=periodic phase=source_reconcile result=completed duration_ms={} resources={} desired_accesses={} desired_identities={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), resources.size(),
+                    desired.accesses().size(), desired.identities().size());
+        } catch (Exception failure) {
+            log.error("trigger=periodic phase=source_reconcile result=failed duration_ms={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), failure);
+            for (var resource : resources) {
+                try {
+                    patchStatus(resourceKey(resource), status("Error", failureDetails(failure),
+                            generation(resource), null, false), resource);
+                } catch (RuntimeException invalidResource) {
+                    log.warn("Cannot report periodic reconciliation failure on invalid DataAccess metadata", invalidResource);
+                }
+            }
+        }
     }
 
     private void reconcileInitialState(List<GenericKubernetesResource> resources)
@@ -289,6 +358,9 @@ public final class DataAccessController
             return;
         }
         acceptingEvents = false;
+        if (periodicReconciliation != null) {
+            periodicReconciliation.cancel(false);
+        }
         eventQueue.shutdown();
         awaitQueueTermination();
         if (informer != null) {
@@ -478,6 +550,17 @@ public final class DataAccessController
                 event.key().name()
         );
         try {
+            if (config.reconciliationIntervalMillis() > 0) {
+                // A timer pass may have observed newer source than a queued
+                // informer event, including a new UID at the same name.
+                var current = resource(event.key()).get();
+                if (current != null) {
+                    event = new DataAccessEvent(isDeleting(current) ? EventType.DELETE : EventType.APPLY,
+                            current, event.key());
+                } else if (event.type() != EventType.DELETE) {
+                    return;
+                }
+            }
             if (event.type() == EventType.DELETE) {
                 reconcileDelete(event);
             }
@@ -1019,11 +1102,23 @@ public final class DataAccessController
             ResourceKey key,
             Map<String, Object> desiredStatus)
     {
+        patchStatus(key, desiredStatus, null);
+    }
+
+    private void patchStatus(
+            ResourceKey key,
+            Map<String, Object> desiredStatus,
+            GenericKubernetesResource expected)
+    {
         List<Long> retryDelays = config.statusRetryDelaysMillis();
         for (int attempt = 0; attempt <= retryDelays.size(); attempt++) {
             try {
                 GenericKubernetesResource current = resource(key).get();
                 if (current == null) {
+                    return;
+                }
+                if (expected != null && (!java.util.Objects.equals(current.getMetadata().getUid(), expected.getMetadata().getUid())
+                        || generation(current) != generation(expected))) {
                     return;
                 }
                 Map<String, ?> currentStatus = optionalObject(
@@ -1039,15 +1134,19 @@ public final class DataAccessController
                     return;
                 }
 
-                GenericKubernetesResource patch = patchResource(
-                        key,
-                        current.getMetadata().getResourceVersion()
-                );
-                patch.setAdditionalProperty(
-                        "status",
-                        desiredStatus
-                );
-                resource(key).patchStatus(patch);
+                Map<String, Object> nextStatus = new LinkedHashMap<>(currentStatus);
+                desiredStatus.forEach((field, value) -> {
+                    // Preserve JSON merge's existing null-as-removal contract.
+                    if (value == null) nextStatus.remove(field);
+                    else nextStatus.put(field, value);
+                });
+                // Replace snapshot arrays exactly, preserve unknown status
+                // fields, and reject a concurrent source/status replacement.
+                String patch = io.fabric8.kubernetes.client.utils.Serialization.asJson(List.of(
+                        Map.of("op", "replace", "path", "/metadata/resourceVersion",
+                                "value", current.getMetadata().getResourceVersion()),
+                        Map.of("op", "add", "path", "/status", "value", nextStatus)));
+                resource(key).subresource("status").patch(PatchContext.of(PatchType.JSON), patch);
                 return;
             }
             catch (RuntimeException e) {
@@ -1113,8 +1212,16 @@ public final class DataAccessController
 
     private void removeFinalizer(ResourceKey key)
     {
+        removeFinalizer(key, null);
+    }
+
+    private void removeFinalizer(ResourceKey key, String expectedUid)
+    {
         GenericKubernetesResource current = resource(key).get();
         if (current == null) {
+            return;
+        }
+        if (expectedUid != null && !expectedUid.equals(current.getMetadata().getUid())) {
             return;
         }
         List<String> finalizers = finalizers(current);

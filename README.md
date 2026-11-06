@@ -43,7 +43,7 @@ only in core memory and is lost on restart. After startup, the first successful
 reconciliation reapplies the current declaration to every backend represented
 in current or restored state, even when those declarations are equal. Unused
 configured backends are not sent an empty state. Later unchanged backend states
-are skipped; PACT does not periodically repair external drift. Startup repair
+are skipped unless Kubernetes periodic reconciliation is enabled. Startup repair
 is limited to scopes recoverable from current/restored declarations and backend
 configuration; it cannot recover an attempted scope known only to the lost process.
 
@@ -197,7 +197,7 @@ example, to publish and pull release `10`:
 python integration/scripts/check-release.py 10
 git tag image-v10
 git push origin image-v10
-docker pull ghcr.io/pactproject/pact:10
+docker pull ghcr.io/pactproject/pact:11
 ```
 
 GHCR package visibility is managed in GitHub; make the package public there if

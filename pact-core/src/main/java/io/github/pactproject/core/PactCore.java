@@ -46,14 +46,25 @@ public final class PactCore implements AutoCloseable {
 
     public synchronized void apply(PactState desiredState)
             throws CoreException {
+        apply(desiredState, false);
+    }
+
+    /** Re-read and reconcile every participating backend, including equal declarations. */
+    public synchronized void reapply(PactState desiredState)
+            throws CoreException {
+        apply(desiredState, true);
+    }
+
+    private void apply(PactState desiredState, boolean force)
+            throws CoreException {
         if (closed) throw new IllegalStateException("PACT core is closed");
 
         String reconciliationId = UUID.randomUUID().toString();
         long started = System.nanoTime();
-        log.info("reconciliation={} phase=reconcile result=started desired_accesses={} desired_identities={} startup={}",
-                reconciliationId, desiredState.accesses().size(), desiredState.identities().size(), !startupReconciled);
+        log.info("reconciliation={} phase=reconcile result=started desired_accesses={} desired_identities={} startup={} force={}",
+                reconciliationId, desiredState.accesses().size(), desiredState.identities().size(), !startupReconciled, force);
         try {
-            applyDesiredState(desiredState, reconciliationId);
+            applyDesiredState(desiredState, reconciliationId, force);
             log.info("reconciliation={} phase=reconcile result=completed duration_ms={}", reconciliationId, elapsedMillis(started));
         } catch (CoreException | RuntimeException e) {
             log.error("reconciliation={} phase=reconcile result=failed duration_ms={} recovery_backends={} error_type={}",
@@ -62,7 +73,7 @@ public final class PactCore implements AutoCloseable {
         }
     }
 
-    private void applyDesiredState(PactState desiredState, String reconciliationId) throws CoreException {
+    private void applyDesiredState(PactState desiredState, String reconciliationId, boolean force) throws CoreException {
 
         reconciliationStarted = true;
         log.debug(
@@ -109,7 +120,7 @@ public final class PactCore implements AutoCloseable {
 
             // Restored declarations do not prove that a previous process completed
             // its writes. Reconcile every participating backend once after startup.
-            if (startupReconciled && previousState.equals(desiredStateForBackend)
+            if (!force && startupReconciled && previousState.equals(desiredStateForBackend)
                     && !recoveryStates.containsKey(backendId)) {
                 log.debug(
                         "reconciliation={} backend={} phase=skip result=unchanged",

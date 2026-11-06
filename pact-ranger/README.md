@@ -152,7 +152,9 @@ matching policies, allowing a removed Ranger user to be restored on an actual
 apply without rewriting the policy. These accounts remain after cleanup.
 This is not a periodic repair trigger: an equal declaration remains skipped by
 core after successful startup, while startup or source transitions invoke the
-backend. Failures reading the service, definition or policy catalog stop writes.
+backend. Kubernetes may opt into `reconciliation-interval-millis` to force fresh
+current-state passes without source changes; the default is disabled. Failures
+reading the service, definition or policy catalog stop writes.
 
 ## Integration tests
 

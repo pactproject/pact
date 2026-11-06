@@ -11,6 +11,25 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PactCoreRecoveryTest {
     @Test
+    void failedForcedPassCompensatesAndNextTickUsesLatestSourceAndAllAttemptedScope() throws Exception {
+        var backend = new ScopedBackend("db");
+        var core = new PactCore(List.of(backend));
+        var a = state(access("db", "a"));
+        var b = state(access("db", "b"));
+        var c = state(access("db", "c"));
+        core.apply(a);
+        backend.failApply = true;
+        assertThrows(ApplyException.class, () -> core.reapply(a));
+        assertEquals(a.accesses(), backend.actual, "Successful compensation restores previous declaration");
+        backend.failApply = backend.failRollback = true;
+        assertThrows(RollbackException.class, () -> core.reapply(b));
+        core.reapply(c);
+        assertEquals(c.accesses(), backend.actual);
+        assertEquals(Set.of(a, b), backend.lastRecovery);
+        core.reapply(PactState.empty());
+        assertTrue(backend.actual.isEmpty());
+    }
+    @Test
     void newCoreRepairsPartialWritesInRestoredScopeEvenWhenSourceWasReverted() throws Exception {
         var backend = new ScopedBackend("db");
         var previous = state(access("db", "a"));

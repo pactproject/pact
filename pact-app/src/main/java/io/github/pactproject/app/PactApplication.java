@@ -182,6 +182,18 @@ public final class PactApplication
             managedStateProvider.start(
                     new StateReconciler() {
                         @Override
+                        public void reapply(io.github.pactproject.api.PactState state)
+                                throws StateReconciliationException
+                        {
+                            try {
+                                core.reapply(state);
+                            }
+                            catch (CoreException e) {
+                                throw new StateReconciliationException("Failed to reapply desired state", e);
+                            }
+                        }
+
+                        @Override
                         public void restoreAppliedState(
                                 io.github.pactproject.api.PactState state)
                                 throws StateReconciliationException

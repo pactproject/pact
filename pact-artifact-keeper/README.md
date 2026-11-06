@@ -154,13 +154,20 @@ Rollback reapplies the previous declaration using current references; it does
 not recreate the deleted repository or restore its orphan permissions.
 
 External recreation alone does not trigger reconciliation. After successful
-startup, core skips equal declarations, and Kubernetes informer resync does not
+startup, ordinary core calls skip equal declarations, and Kubernetes informer resync does not
 periodically re-resolve repository names or retry these reference failures.
 Correct missing desired references first, then change the declaration to the
 current name/ID or restart PACT to force startup reconciliation. Restart can
 fail while a current desired reference is missing. Disabling Kubernetes
 finalizers only unblocks resource deletion; it does not repair Artifact Keeper
 permissions or change this validation behavior.
+
+Kubernetes can enable `reconciliation-interval-millis` (default `0`, disabled).
+Each periodic pass reads current source and Secrets and re-resolves names through
+the normal backend transaction path. A same-key replacement is then repaired
+without a spec change or restart, including overlapping DataAccess declarations.
+Missing/ambiguous desired references and incomplete catalogs still prevent writes;
+the next interval retries. An explicit old UUID never follows the replacement.
 
 For a repository selected by a still-valid name/key, deleting its only
 DataAccess and then creating it again is a supported repair path: deletion
@@ -183,7 +190,8 @@ name/ID equivalence and revocation. Fake tests force orphan rows independently o
 the server's cascade behavior.
 Real Kubernetes/AK tests also cover delete/recreate with finalizers enabled and
 disabled, startup with a deleting resource, and the unchanged overlapping-state
-case followed by startup repair.
+case followed by startup repair. With periodic reconciliation enabled, live tests
+verify replacement-ID repair in the same process with unchanged overlapping specs.
 
 Filesystem access uses `principal`, `resource.backendId`, `resource.target`,
 and `attributes` (`actions`, `principal-type`, and optional `allowed_cidrs`), as

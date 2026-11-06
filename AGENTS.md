@@ -106,8 +106,12 @@ These instructions cover both new backends and changes to existing plugins.
   backend even when it equals restored state; restoration itself remains read-only.
   Only IDs present in previous or desired state or retained recovery scope
   participate; an unused configured backend is not sent an empty state at startup.
-  There is no periodic unconditional external-drift repair on an unchanged
-  declaration. Successful transitions retain secret-free applied state; failed
+  Kubernetes can opt into periodic forced reconciliation with
+  `reconciliation-interval-millis` (default 0/disabled). It reads current source
+  and Secrets and runs serially with events; never reapply cached successful
+  declarations instead of current source. Forced passes bypass equality but
+  preserve participating scope and prepare/apply/compensation.
+  Successful transitions retain secret-free applied state; failed
   transitions do not advance it. Restore is startup-only.
 
 ## Designing and implementing a backend
@@ -180,7 +184,7 @@ Implementation rules:
   retains secret-free states from every uncertain transition as cleanup scope;
   do not replace the desired target with those states or merge their grants into
   desired permissions. After successful startup reconciliation, only failed
-  compensation overrides the equality shortcut.
+  compensation and explicit forced reconciliation override the equality shortcut.
 - `prepareTransaction(previous, desired, recoveryStates)` must remain read-only
   and retain recovery scopes for both application and its compensation. The API
   default explicitly rejects non-empty recovery scopes unless a plugin supports

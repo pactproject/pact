@@ -156,7 +156,9 @@ backend's principal-mode permit creation. Missing previous users do not block
 cleanup of their verified owned generated roles. Missing shared-role references
 and changed generated-role ownership still fail closed before writes.
 Apply rechecks these references after preparation. Core's usual equality
-shortcut and startup/source repair triggers remain unchanged.
+shortcut and startup/source repair triggers remain unchanged. Kubernetes may
+enable `reconciliation-interval-millis` (default 0) for periodic current-state
+passes that bypass equality within the same documented user/role scope.
 
 ## Account passwords and compensation
 

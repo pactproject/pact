@@ -22,6 +22,23 @@ comma-separated sequence of positive millisecond delays; it controls retries
 after the initial status patch attempt. These settings are configured in the
 state provider's `config` map.
 
+Set `reconciliation-interval-millis: "300000"` for periodic reconciliation every
+five minutes. The default `"0"` disables it. This is independent of informer
+resync. After successful startup, each tick reads the current complete DataAccess
+list and referenced Secrets, excludes deleting resources, and forces application
+even when declarations are equal. It reconciles participating backend scopes,
+including previous/recovery scope, without sending empty state to unused backend
+instances. The snapshot/filesystem provider remains one-shot.
+
+Periodic passes and resource events share one serial worker. The interval is a
+fixed delay after a periodic pass finishes; slow passes do not accumulate timer
+tasks. Invalid declarations, missing Secrets and failed catalog reads prevent
+application; failed passes retain successful snapshots and are retried at the
+next interval. Successful cleanup releases deleting resources' PACT finalizers.
+Shutdown cancels the timer and drains queued work before closing clients.
+The pass uses the normal core prepare/apply/compensation contract and does not
+persist failed-compensation recovery scopes across process restarts.
+
 Finalizers are enabled by default. Set `finalizers-enabled: "false"` to opt out
 for every DataAccess observed by this controller:
 
@@ -264,5 +281,6 @@ deletion to finish before creating the same DataAccess name again.
 Replacing one of two declarations with identical accesses leaves their
 aggregate unchanged and does not force backend reconciliation. A separate live
 test verifies this limit and repairs the recreated repository on controller
-startup. Finalizer opt-out keeps cleanup best effort, including after missed
+startup. When periodic reconciliation is enabled, a separate live case repairs
+the same unchanged overlapping declarations without restart. Finalizer opt-out keeps cleanup best effort, including after missed
 events or controller downtime.

@@ -11,7 +11,8 @@ public record KubernetesConfig(
         long informerResyncMillis,
         long informerStartTimeoutSeconds,
         List<Long> statusRetryDelaysMillis,
-        boolean finalizersEnabled)
+        boolean finalizersEnabled,
+        long reconciliationIntervalMillis)
 {
     private static final long DEFAULT_INFORMER_RESYNC_MILLIS = 5_000L;
     private static final long DEFAULT_INFORMER_START_TIMEOUT_SECONDS = 30L;
@@ -25,7 +26,8 @@ public record KubernetesConfig(
                     "informer-resync-millis",
                     "informer-start-timeout-seconds",
                     "status-retry-delays-millis",
-                    "finalizers-enabled"
+                    "finalizers-enabled",
+                    "reconciliation-interval-millis"
             );
 
     public KubernetesConfig
@@ -34,6 +36,9 @@ public record KubernetesConfig(
         requireValue(version, "version");
         requireValue(plural, "plural");
         requirePositive(informerResyncMillis, "informer-resync-millis");
+        if (reconciliationIntervalMillis < 0) {
+            throw new IllegalArgumentException("Kubernetes config 'reconciliation-interval-millis' must be zero or positive");
+        }
         requirePositive(
                 informerStartTimeoutSeconds,
                 "informer-start-timeout-seconds"
@@ -45,6 +50,15 @@ public record KubernetesConfig(
                             + "must contain only positive integers"
             );
         }
+    }
+
+    public KubernetesConfig(
+            String group, String version, String plural,
+            long informerResyncMillis, long informerStartTimeoutSeconds,
+            List<Long> statusRetryDelaysMillis, boolean finalizersEnabled)
+    {
+        this(group, version, plural, informerResyncMillis, informerStartTimeoutSeconds,
+                statusRetryDelaysMillis, finalizersEnabled, 0L);
     }
 
     public KubernetesConfig(
@@ -122,7 +136,8 @@ public record KubernetesConfig(
                         "status-retry-delays-millis",
                         DEFAULT_STATUS_RETRY_DELAYS_MILLIS
                 ),
-                configuredBoolean(config, "finalizers-enabled", true)
+                configuredBoolean(config, "finalizers-enabled", true),
+                configuredLong(config, "reconciliation-interval-millis", 0L)
         );
     }
 

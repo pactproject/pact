@@ -11,6 +11,16 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class KubernetesConfigTest
 {
     @Test
+    void periodicReconciliationIsOptInAndRejectsInvalidIntervals()
+    {
+        assertEquals(0L, KubernetesConfig.from(Map.of()).reconciliationIntervalMillis());
+        assertEquals(0L, KubernetesConfig.from(Map.of("reconciliation-interval-millis", "0")).reconciliationIntervalMillis());
+        assertEquals(300_000L, KubernetesConfig.from(Map.of("reconciliation-interval-millis", "300000")).reconciliationIntervalMillis());
+        for (String value : List.of("-1", "", "1.5", "300ms", "9223372036854775808")) {
+            assertThrows(IllegalArgumentException.class, () -> KubernetesConfig.from(Map.of("reconciliation-interval-millis", value)));
+        }
+    }
+    @Test
     void finalizersAreEnabledByDefaultAndCanBeDisabled()
     {
         assertEquals(true, KubernetesConfig.from(Map.of()).finalizersEnabled());

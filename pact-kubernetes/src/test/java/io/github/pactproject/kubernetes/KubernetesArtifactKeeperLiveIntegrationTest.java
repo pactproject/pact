@@ -51,6 +51,52 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void periodicReconciliationRepairsRecreatedRepositoryWithUnchangedOverlappingDataAccess(boolean finalizersEnabled) throws Exception {
+        try (var fixture = new Fixture()) {
+            var base = ArtifactKeeperControllerProcess.kubernetesConfig();
+            var config = new io.github.pactproject.kubernetes.config.KubernetesConfig(
+                    base.group(), base.version(), base.plural(), base.informerResyncMillis(),
+                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis(), finalizersEnabled, 500L);
+            var core = new PactCore(List.of(new ArtifactKeeperBackend("packages", fixture.ak)));
+            try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), config)) {
+                provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
+                fixture.createDataAccess(fixture.repository);
+                fixture.awaitReady();
+                String shared = fixture.name + "-shared";
+                fixture.createDataAccess(fixture.repository, shared);
+                fixture.awaitReady(shared);
+                var original = fixture.resources().withName(fixture.name).get();
+                String oldRepositoryId = fixture.repositoryId;
+                fixture.recreateRepository();
+                assertNotEquals(oldRepositoryId, fixture.repositoryId);
+                await(() -> {
+                    try {
+                        var grants = fixture.ak.getPermissions();
+                        return grants.size() == 5
+                                && grants.stream().anyMatch(p -> p.targetId().equals(fixture.repositoryId))
+                                && grants.stream().noneMatch(p -> p.targetId().equals(oldRepositoryId));
+                    } catch (io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException failure) {
+                        if (failure.getMessage() != null && failure.getMessage().startsWith(
+                                "Artifact Keeper catalog is incomplete or inconsistent: /api/v1/permissions")) return false;
+                        throw new AssertionError("Cannot inspect periodic repair", failure);
+                    }
+                }, "periodic repair without a source change or process restart");
+                fixture.awaitReady();
+                fixture.assertGrants();
+                var repaired = fixture.resources().withName(fixture.name).get();
+                assertEquals(original.getMetadata().getUid(), repaired.getMetadata().getUid());
+                assertEquals(original.getMetadata().getGeneration(), repaired.getMetadata().getGeneration());
+                assertEquals(original.getAdditionalProperties().get("spec"), repaired.getAdditionalProperties().get("spec"));
+                fixture.resources().withName(fixture.name).delete();
+                await(() -> fixture.resources().withName(fixture.name).get() == null, "remove overlapping declaration");
+                fixture.assertGrants();
+                fixture.deleteAndAwait(shared);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void recreatedRepositoryThenDeletedAndRecreatedDataAccessUsesNewUidsAndRevokesOldGrants(boolean finalizersEnabled) throws Exception {
         try (var fixture = new Fixture()) {
             var base = ArtifactKeeperControllerProcess.kubernetesConfig();

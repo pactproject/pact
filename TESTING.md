@@ -72,6 +72,21 @@ tests. An unsupported request must not silently succeed.
 
 ## Shared coordination and provider tests
 
+Periodic reconciliation is covered by
+[KubernetesPeriodicReconciliationTest](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesPeriodicReconciliationTest.java):
+opt-in/default-off behavior, shutdown, current source and Secret versions,
+last successful snapshot retention and retry, invalid siblings/catalog failure,
+empty-state deletion retry and serial execution under a blocked periodic pass.
+[StateReconcilerTest](pact-api/src/test/java/io/github/pactproject/api/StateReconcilerTest.java)
+checks explicit failure when a custom reconciler does not support forced passes.
+[PactCoreTest#forcedPassRepairsEqualAccessAndIdentityStateWithoutTouchingUnusedBackends](pact-core/src/test/java/io/github/pactproject/core/PactCoreTest.java),
+[PactCoreTest#forcedPassRetainsPrepareOrderingForEqualBackends](pact-core/src/test/java/io/github/pactproject/core/PactCoreTest.java), and
+[PactCoreRecoveryTest#failedForcedPassCompensatesAndNextTickUsesLatestSourceAndAllAttemptedScope](pact-core/src/test/java/io/github/pactproject/core/PactCoreRecoveryTest.java)
+cover forced scope, coordination and compensation/retry.
+[KubernetesArtifactKeeperLiveIntegrationTest#periodicReconciliationRepairsRecreatedRepositoryWithUnchangedOverlappingDataAccess](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesArtifactKeeperLiveIntegrationTest.java)
+checks real replacement IDs without changing declarations, UID, generation or
+process, with overlapping accesses in both finalizer modes.
+
 Core prepares all changed backends before applying any, records apply as
 started before invoking it, and compensates only started transactions in reverse
 order, including a partially failed one. A preparation failure never triggers
@@ -81,7 +96,8 @@ continues after a rollback failure, and the original failure remains available.
 Core reapplies every participating backend on startup even when current and
 restored declarations are equal. After a successful startup pass, equal backend
 states are skipped even if the external system has drifted, unless compensation
-previously failed. It does not periodically repair that drift. Only backends present in previous or desired
+previously failed or a forced pass was requested. Kubernetes can opt into
+periodic forced passes; the default remains disabled. Only backends present in previous or desired
 state or retained recovery scope participate; an unused configured
 instance does not receive empty state on startup. This is separate from plugin
 idempotency. A configuration-only mode change takes effect during startup

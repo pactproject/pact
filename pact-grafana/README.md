@@ -190,7 +190,9 @@ core memory and are lost at restart. Initially empty history does not establish
 that external ACLs are empty. Core reconciles participating backends once at
 startup; afterward it skips ordinary unchanged declarations. A rename alone
 does not trigger a backend reconciliation; there is no unconditional external-
-drift repair.
+drift repair by default. Kubernetes may opt into periodic current-state passes
+with `reconciliation-interval-millis`; these bypass equality and resolve current
+names/UIDs again, without expanding the documented ACL scope.
 
 The B12 regression suite also replaces a dashboard or login between preparation
 and apply. Grafana has durable object UIDs and numeric user IDs, so those races

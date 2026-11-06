@@ -63,5 +63,10 @@ public final class ArtifactKeeperControllerProcess {
             }
             catch (CoreException e) { throw new StateReconciliationException("Cannot apply core state", e); }
         }
+
+        @Override public void reapply(PactState state) throws StateReconciliationException {
+            try { core.reapply(state); }
+            catch (CoreException e) { throw new StateReconciliationException("Cannot reapply core state", e); }
+        }
     }
 }

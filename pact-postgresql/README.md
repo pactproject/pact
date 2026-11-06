@@ -697,7 +697,9 @@ Declarations use exact native names/signatures, not durable PostgreSQL OID
 selectors. A drop/recreate under the same database/schema/object/role name is
 resolved again on actual application; native deletion removes the old object's
 ACLs. Equal declarations remain skipped after successful core startup; a source
-transition or startup reconciliation is required to repair replacement objects.
+transition, startup reconciliation, or enabled Kubernetes periodic reconciliation
+is required to repair replacement objects. `reconciliation-interval-millis`
+defaults to 0/disabled; enabled passes retain the same validation and cleanup scope.
 
 Preparation and apply both validate all desired grant/default references and
 identity existence/LOGIN requirements read-only before identity or ACL writes.

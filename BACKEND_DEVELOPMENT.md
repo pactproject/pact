@@ -24,7 +24,7 @@ PACT's extension point is `pact-api`:
   clients created before a later initialization failure. Close must not revoke
   permissions or delete accounts.
 - `PactCore` groups state by backend id, skips unchanged backends after a successful
-  startup reconciliation, prepares
+  startup reconciliation except for explicitly forced passes, prepares
   transactions for changed backends, then applies them in deterministic backend
   id order.
 
@@ -170,7 +170,11 @@ or names are reused. A retry must target the latest source declaration.
 Document the repair trigger. Fresh per-apply lookups do not imply periodic drift
 repair: after startup core normally skips equal declarations, and Kubernetes
 resync alone does not refresh external names. Test direct apply and supported
-startup/source transitions. Log backend ID, native object/permission IDs, target
+startup/source transitions and enabled periodic passes. Kubernetes
+`reconciliation-interval-millis` (default 0) forces a fresh aggregate source/Secret
+read and the same core transaction path on one serial worker. It does not invoke
+unused configured backends or persist recovery history across restarts.
+Log backend ID, native object/permission IDs, target
 type and phase so aggregated-state failures are distinguishable from the event
 that exposed them. The required lifecycle matrix is B12 in [TESTING.md](TESTING.md).
 

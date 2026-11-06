@@ -131,6 +131,22 @@ class KubernetesLiveIntegrationTest {
 
             provider.close();
             client = new KubernetesClientBuilder().build();
+            var statusResource = client.genericKubernetesResources(context).inNamespace(namespace).withName(name);
+            String staleVersion = statusResource.get().getMetadata().getResourceVersion();
+            statusResource.edit(current -> {
+                current.getMetadata().setAnnotations(Map.of("pact-test", "concurrent-update"));
+                return current;
+            });
+            String stalePatch = io.fabric8.kubernetes.client.utils.Serialization.asJson(List.of(
+                    Map.of("op", "replace", "path", "/metadata/resourceVersion", "value", staleVersion),
+                    Map.of("op", "add", "path", "/status", "value", Map.of("phase", "Stale"))));
+            var conflict = org.junit.jupiter.api.Assertions.assertThrows(
+                    io.fabric8.kubernetes.client.KubernetesClientException.class,
+                    () -> statusResource.subresource("status").patch(
+                            io.fabric8.kubernetes.client.dsl.base.PatchContext.of(
+                                    io.fabric8.kubernetes.client.dsl.base.PatchType.JSON), stalePatch));
+            assertEquals(409, conflict.getCode(), "Native API must reject stale status resourceVersion");
+            assertEquals(spec, status(statusResource.get()).get("lastAppliedSpec"));
             RecordingReconciler restartedReconciler = new RecordingReconciler();
             provider = new KubernetesStateProvider(client, config);
             provider.start(restartedReconciler);

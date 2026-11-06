@@ -1,3 +1,42 @@
+# PACT 11
+
+## Changes
+
+- Kubernetes supports opt-in periodic reconciliation through
+  `reconciliation-interval-millis`, default `"0"` (disabled). `"300000"` enables
+  a five-minute fixed delay. Each pass reads current DataAccess and Secret state
+  and forces participating backends through ordinary prepare/apply/compensation,
+  including unchanged declarations and retained cleanup/recovery scopes.
+- Resource events and periodic passes share one serial worker. Failed passes
+  preserve successful status snapshots and retry on the next interval. Deleting
+  resources are excluded from desired state; their finalizers are released only
+  after successful cleanup when enabled. Shutdown cancels the timer and drains work.
+- Status snapshots use exact array replacement and resource-version checks.
+  Periodic status writes are guarded by source UID/generation; queued events
+  refresh current source to avoid replaying a spec older than a periodic pass.
+- API adds `StateReconciler.reapply`; unsupported custom reconcilers fail
+  explicitly. The application forwards it to `PactCore.reapply`, which bypasses
+  equality while preserving backend ordering, scope and compensation.
+- Kubernetes plugin is 1.0.3. Helm chart 1.2.0 defaults to image 11; other plugin
+  versions are unchanged.
+
+## Upgrade from 10
+
+Use the bundled plugins rebuilt against API 11. Periodic behavior is disabled
+unless configured; filesystem remains one-shot. In Helm values, set
+`pact.stateProvider.config.reconciliation-interval-millis: "300000"` and restart
+the controller. Repeated passes enforce each backend's existing authoritative
+scope, so declare all intended permissions and use one writer per overlapping
+scope. Unused configured backends still receive no empty state.
+
+Same-name repository recreation can be repaired without changing DataAccess or
+restarting PACT, including identical overlapping declarations. Explicit old IDs,
+missing desired references and failed/incomplete catalog reads still fail closed.
+Timer retries do not persist failed-compensation scopes across process restarts
+or guarantee deletion cleanup with finalizers disabled.
+
+---
+
 # PACT 10
 
 ## Changes

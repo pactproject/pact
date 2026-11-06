@@ -19,7 +19,7 @@ helm upgrade --install pact .\charts\pact `
   --values .\pact-values.yaml
 ```
 
-The chart's default image is `ghcr.io/pactproject/pact:10`. Set a repository
+The chart's default image is `ghcr.io/pactproject/pact:11`. Set a repository
 and version explicitly for the features required by your deployment.
 
 The chart installs a `DataAccess` CRD by default. Set `crd.create: false` when
@@ -42,12 +42,15 @@ subresource (`patch`). This is separate from Secret access.
 ## PACT configuration
 
 The chart creates a ConfigMap from `pact.stateProvider.config` and
-`pact.backends`. For example:
+`pact.backends`. Periodic reconciliation is disabled by default (`"0"`). The
+example below enables a full current-state pass every five minutes, serially
+with resource events; informer resync is a separate setting.
 
 ```yaml
 pact:
   stateProvider:
     config:
+      reconciliation-interval-millis: "300000"
       informer-resync-millis: "5000"
       informer-start-timeout-seconds: "30"
       status-retry-delays-millis: "100,200,400"

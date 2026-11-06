@@ -347,6 +347,13 @@ restoration of all five accesses from `status.lastAppliedSpec` without changing
 physical permission IDs, then deletes the resource and verifies real cleanup.
 This is provider persistence; filesystem applied state remains process-local.
 
+Periodic reconciliation cases enable a short fixture-only interval and replace
+the AK repository while two unchanged DataAccess resources request identical
+grants. They verify repair to new native IDs without a spec/generation/UID or
+process change, in both finalizer modes. The generic Kubernetes lifecycle also
+checks that a native status JSON Patch carrying a stale resourceVersion gets
+409 and preserves the successful snapshot.
+
 Lifecycle cases also recreate the repository key with a new native ID, delete
 the DataAccess and recreate the same Kubernetes name with a new UID, in both
 finalizer modes. Enabled finalizers additionally cover deletion while the

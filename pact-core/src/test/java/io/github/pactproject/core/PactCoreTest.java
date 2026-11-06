@@ -93,6 +93,43 @@ class PactCoreTest {
     }
 
     @Test
+    void forcedPassRepairsEqualAccessAndIdentityStateWithoutTouchingUnusedBackends() throws Exception {
+        var grants = new TestBackend("grants");
+        var identities = new TestBackend("identities");
+        var unused = new TestBackend("unused");
+        var core = new PactCore(List.of(grants, identities, unused));
+        var desired = new PactState(Set.of(access("alice", "grants", "table", "events")),
+                Set.of(new Identity("identities", "alice", true, null, null, null)));
+        core.apply(desired);
+        grants.currentState = identities.currentState = PactState.empty();
+        core.reapply(desired);
+        assertEquals(desired.accesses(), grants.currentState().accesses());
+        assertEquals(desired.identities(), identities.currentState().identities());
+        assertEquals(2, grants.applyCount());
+        assertEquals(2, identities.applyCount());
+        assertEquals(0, unused.applyCount());
+        core.apply(desired);
+        assertEquals(2, grants.applyCount(), "Ordinary events still skip equal state after a forced pass");
+        core.reapply(PactState.empty());
+        assertEquals(PactState.empty(), grants.currentState());
+        assertEquals(PactState.empty(), identities.currentState());
+        assertEquals(0, unused.applyCount());
+        core.close();
+        assertThrows(IllegalStateException.class, () -> core.reapply(desired));
+    }
+
+    @Test
+    void forcedPassRetainsPrepareOrderingForEqualBackends() throws Exception {
+        var operations = new ArrayList<String>();
+        var core = new PactCore(List.of(transactionBackend("b", operations), transactionBackend("a", operations)));
+        var desired = state(access("alice", "a", "table", "events"), access("alice", "b", "table", "events"));
+        core.apply(desired);
+        operations.clear();
+        core.reapply(desired);
+        assertEquals(List.of("prepare:a", "prepare:b", "apply:a", "apply:b"), operations);
+    }
+
+    @Test
     void previousStateKeepsSecretVersionButNotPasswordDuringPreparationAndRollback() throws Exception {
         var previousStates = new ArrayList<PactState>();
         var appliedStates = new ArrayList<PactState>();
