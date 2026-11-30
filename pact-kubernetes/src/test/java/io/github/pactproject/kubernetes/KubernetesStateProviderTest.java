@@ -15,6 +15,13 @@ import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.exception.StateProviderException;
 import io.github.pactproject.api.exception.StateReconciliationException;
 import io.github.pactproject.api.StateReconciler;
+import io.github.pactproject.api.Backend;
+import io.github.pactproject.artifactkeeper.ArtifactKeeperBackend;
+import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiPermission;
+import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiRepository;
+import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiUser;
+import io.github.pactproject.artifactkeeper.api.ArtifactKeeperClient;
+import io.github.pactproject.core.PactCore;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
 import io.github.pactproject.kubernetes.config.KubernetesConfig;
 import org.junit.jupiter.api.Test;
@@ -28,6 +35,7 @@ import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -226,13 +234,103 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void startupValidationFailureDoesNotApplyAnyPartialDesiredState() throws Exception {
+    void startupAppliesValidResourceAlongsideInvalidSpec() throws Exception {
         createDataAccess("default", "valid", registrySpec("alice", "read"));
         createDataAccess("default", "invalid", Map.of("resources", "not-an-array"));
         var reconciler = new RecordingReconciler();
         try (var provider = new KubernetesStateProvider(kubernetesClient)) {
-            assertThrows(StateProviderException.class, () -> provider.start(reconciler));
-            assertTrue(reconciler.appliedStates.isEmpty());
+            provider.start(reconciler);
+            awaitDataAccess("default", "invalid", resource -> statusPhase(resource).equals("Error"));
+            awaitDataAccess("default", "valid", resource -> statusPhase(resource).equals("Ready"));
+            assertEquals(new DataAccessCompiler().compile(List.of(registrySpec("alice", "read"))),
+                    reconciler.appliedStates.getFirst());
+        }
+    }
+
+    @Test
+    void startupIsolatesMissingRepositoryAndRetainsItsLastSuccessfulAccess() throws Exception {
+        var previous = registrySpec("bob", "read");
+        var bad = dataAccess("default", "bad", registrySpec("bob", "write", "missing"));
+        bad.setAdditionalProperty("status", Map.of("lastAppliedSpec", previous));
+        kubernetesClient.genericKubernetesResources(DATA_ACCESS).inNamespace("default").resource(bad).create();
+        createDataAccess("default", "good", registrySpec("alice", "write"));
+        var client = new RegistryClient();
+        try (var core = new PactCore(List.of(new ArtifactKeeperBackend("registry", client)));
+             var provider = new KubernetesStateProvider(kubernetesClient)) {
+            provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
+            var failed = awaitDataAccess("default", "bad", resource -> statusPhase(resource).equals("Error"));
+            var ready = awaitDataAccess("default", "good", resource -> statusPhase(resource).equals("Ready"));
+            assertTrue(status(failed).get("lastError").toString().contains("repository not found: missing"));
+            assertEquals(previous, status(failed).get("lastAppliedSpec"));
+            assertNull(status(ready).get("lastError"));
+            assertEquals(Set.of(Set.of("read"), Set.of("write")), client.getPermissions().stream()
+                    .map(ArtifactKeeperApiPermission::actions).collect(java.util.stream.Collectors.toSet()));
+        }
+    }
+
+    @Test
+    void missingPreviouslyAppliedSecretDoesNotFailAnUnrelatedBackendEvent() throws Exception {
+        var registryStates = new CopyOnWriteArrayList<PactState>();
+        Backend registry = new Backend() {
+            public String id() { return "registry"; }
+            public void apply(PactState state) { registryStates.add(state); }
+        };
+        Backend search = new Backend() {
+            public String id() { return "postgres"; }
+            public void validateIdentities(Set<Identity> identities) { }
+            public void apply(PactState state) {
+                assertTrue(state.identities().stream().allMatch(identity -> identity.password() != null));
+            }
+        };
+        createSecret("default", "app-credentials", "password", "private-password");
+        createDataAccess("default", "identity", identitySpec(false));
+        try (var core = new PactCore(List.of(registry, search));
+             var provider = new KubernetesStateProvider(kubernetesClient)) {
+            provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
+            awaitDataAccess("default", "identity", resource -> statusPhase(resource).equals("Ready"));
+            kubernetesClient.secrets().inNamespace("default").withName("app-credentials").delete();
+            createDataAccess("default", "independent", registrySpec("alice", "write"));
+            var ready = awaitDataAccess("default", "independent", resource -> statusPhase(resource).equals("Ready"));
+            assertNull(status(ready).get("lastError"));
+            assertEquals(new DataAccessCompiler().compile(List.of(registrySpec("alice", "write"))), registryStates.getLast());
+            var failed = awaitDataAccess("default", "identity", resource -> statusPhase(resource).equals("Error"));
+            assertEquals(identitySpec(false), status(failed).get("lastAppliedSpec"));
+        }
+    }
+
+    @Test
+    void resolvesExplicitSecretNamespaceOnlyWhenTheSecretAllowsTheDataAccessNamespace() throws Exception {
+        createSecret("allowed", "app-credentials", "password", "local-value");
+        createSecret("credentials", "app-credentials", "password", "remote-value");
+        var secret = kubernetesClient.secrets().inNamespace("credentials").withName("app-credentials").get();
+        secret.getMetadata().setAnnotations(Map.of("com.example.ru/password-secret-from", "another, allowed"));
+        var updated = kubernetesClient.secrets().inNamespace("credentials").resource(secret).update();
+        var allowedSpec = Map.of("resources", List.of(), "identities", List.of(Map.of(
+                "backend", "postgres", "name", "allowed", "passwordSecretRef",
+                Map.of("namespace", "credentials", "name", "app-credentials", "key", "password"))));
+        var deniedSpec = Map.of("resources", List.of(), "identities", List.of(Map.of(
+                "backend", "postgres", "name", "denied", "passwordSecretRef",
+                Map.of("namespace", "credentials", "name", "app-credentials", "key", "password"))));
+        createDataAccess("allowed", "identity", allowedSpec);
+        createDataAccess("denied", "identity", deniedSpec);
+        var reconciler = new RecordingReconciler();
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
+            provider.start(reconciler);
+            var ready = awaitDataAccess("allowed", "identity", resource -> statusPhase(resource).equals("Ready"));
+            var error = awaitDataAccess("denied", "identity", resource -> statusPhase(resource).equals("Error"));
+            assertTrue(status(error).get("lastError").toString().contains("does not allow DataAccess references"));
+            var identity = reconciler.appliedStates.getFirst().identities().iterator().next();
+            assertEquals("remote-value", identity.password().reveal());
+            assertEquals("credentials/app-credentials/password", identity.passwordSource());
+            assertEquals(updated.getMetadata().getResourceVersion(), lastIdentitySecretVersion(ready));
+            assertTrue(!status(ready).toString().contains("remote-value"));
+            var restored = new RecordingReconciler();
+            try (var restarted = new KubernetesStateProvider(kubernetesClient)) {
+                restarted.start(restored);
+                var previous = restored.restoredState.identities().iterator().next();
+                assertEquals(identity, previous);
+                assertNull(previous.password());
+            }
         }
     }
 
@@ -1025,12 +1123,17 @@ class KubernetesStateProviderTest
 
     private Map<String, ?> registrySpec(String user, String permission)
     {
+        return registrySpec(user, permission, "repository-a");
+    }
+
+    private Map<String, ?> registrySpec(String user, String permission, String repository)
+    {
         return Map.of(
                 "resources",
                 List.of(
                         Map.of(
                                 "registry",
-                                Map.of("name", "repository-a"),
+                                Map.of("name", repository),
                                 "access",
                                 List.of(
                                         Map.of(
@@ -1149,6 +1252,37 @@ class KubernetesStateProviderTest
                 throw failure;
             }
             appliedStates.add(desiredState);
+        }
+    }
+
+    private static final class RegistryClient implements ArtifactKeeperClient {
+        private final List<ArtifactKeeperApiPermission> permissions = new CopyOnWriteArrayList<>();
+
+        @Override public List<ArtifactKeeperApiUser> getUsers() {
+            return List.of(new ArtifactKeeperApiUser("alice-id", "alice"), new ArtifactKeeperApiUser("bob-id", "bob"));
+        }
+
+        @Override public List<ArtifactKeeperApiRepository> getRepositories() {
+            return List.of(new ArtifactKeeperApiRepository("repo-id", "repository-a"));
+        }
+
+        @Override public List<ArtifactKeeperApiPermission> getPermissions() {
+            return List.copyOf(permissions);
+        }
+
+        @Override public ArtifactKeeperApiPermission createPermission(String principalType, String principalId,
+                String targetType, String targetId, Set<String> actions) {
+            var permission = new ArtifactKeeperApiPermission(principalId, principalType, principalId, targetType, targetId, actions);
+            permissions.add(permission);
+            return permission;
+        }
+
+        @Override public void deletePermission(String permissionId) {
+            permissions.removeIf(permission -> permission.id().equals(permissionId));
+        }
+
+        @Override public ArtifactKeeperApiUser createServiceAccount(String name) {
+            throw new AssertionError("Unexpected account creation for " + name);
         }
     }
 

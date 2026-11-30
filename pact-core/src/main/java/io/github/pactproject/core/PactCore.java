@@ -27,6 +27,7 @@ public final class PactCore implements AutoCloseable {
     private PactState appliedState = PactState.empty();
     // Runtime only: preserve every possibly affected scope until apply or rollback succeeds.
     private final Map<String, Set<PactState>> recoveryStates = new HashMap<>();
+    private final Set<String> deferredChecks = new HashSet<>();
     private boolean startupReconciled;
     private boolean reconciliationStarted;
     private boolean closed;
@@ -46,16 +47,17 @@ public final class PactCore implements AutoCloseable {
 
     public synchronized void apply(PactState desiredState)
             throws CoreException {
-        apply(desiredState, false);
+        reconcile(desiredState, Set.of(), false);
     }
 
     /** Re-read and reconcile every participating backend, including equal declarations. */
     public synchronized void reapply(PactState desiredState)
             throws CoreException {
-        apply(desiredState, true);
+        reconcile(desiredState, Set.of(), true);
     }
 
-    private void apply(PactState desiredState, boolean force)
+    /** Reconcile the available scope while preserving agreement and recovery for deferred backends. */
+    public synchronized void reconcile(PactState desiredState, Set<String> deferredBackends, boolean force)
             throws CoreException {
         if (closed) throw new IllegalStateException("PACT core is closed");
 
@@ -64,7 +66,7 @@ public final class PactCore implements AutoCloseable {
         log.info("reconciliation={} phase=reconcile result=started desired_accesses={} desired_identities={} startup={} force={}",
                 reconciliationId, desiredState.accesses().size(), desiredState.identities().size(), !startupReconciled, force);
         try {
-            applyDesiredState(desiredState, reconciliationId, force);
+            applyDesiredState(desiredState, deferredBackends, reconciliationId, force);
             log.info("reconciliation={} phase=reconcile result=completed duration_ms={}", reconciliationId, elapsedMillis(started));
         } catch (CoreException | RuntimeException e) {
             log.error("reconciliation={} phase=reconcile result=failed duration_ms={} recovery_backends={} error_type={}",
@@ -73,15 +75,14 @@ public final class PactCore implements AutoCloseable {
         }
     }
 
-    private void applyDesiredState(PactState desiredState, String reconciliationId, boolean force) throws CoreException {
+    private void applyDesiredState(PactState desiredState, Set<String> deferredBackends,
+            String reconciliationId, boolean force) throws CoreException {
 
         reconciliationStarted = true;
         log.debug(
                 "Applying desired state with {} accesses",
                 desiredState.accesses().size()
         );
-
-        validateBackends(desiredState);
 
         var previousByBackend = groupByBackend(appliedState);
         var desiredByBackend = groupByBackend(desiredState);
@@ -90,6 +91,15 @@ public final class PactCore implements AutoCloseable {
         backendIds.addAll(previousByBackend.keySet());
         backendIds.addAll(desiredByBackend.keySet());
         backendIds.addAll(recoveryStates.keySet());
+        for (String backendId : backendIds) {
+            if (deferredBackends.contains(backendId)) {
+                deferredChecks.add(backendId);
+                log.info("reconciliation={} backend={} phase=skip result=deferred", reconciliationId, backendId);
+            } else if (!backends.containsKey(backendId)) {
+                throw new BackendNotFoundException(backendId);
+            }
+        }
+        backendIds.removeAll(deferredBackends);
 
         log.debug(
                 "Reconciling backends: {}",
@@ -121,7 +131,7 @@ public final class PactCore implements AutoCloseable {
             // Restored declarations do not prove that a previous process completed
             // its writes. Reconcile every participating backend once after startup.
             if (!force && startupReconciled && previousState.equals(desiredStateForBackend)
-                    && !recoveryStates.containsKey(backendId)) {
+                    && !recoveryStates.containsKey(backendId) && !deferredChecks.contains(backendId)) {
                 log.debug(
                         "reconciliation={} backend={} phase=skip result=unchanged",
                         reconciliationId, backendId
@@ -183,13 +193,27 @@ public final class PactCore implements AutoCloseable {
             }
         }
 
-        appliedState = desiredState.withoutSecrets();
+        var agreedAccesses = new HashSet<Access>();
+        var agreedIdentities = new HashSet<Identity>();
+        desiredByBackend.forEach((id, state) -> {
+            if (!deferredBackends.contains(id)) {
+                agreedAccesses.addAll(state.accesses());
+                agreedIdentities.addAll(state.identities());
+            }
+        });
+        previousByBackend.forEach((id, state) -> {
+            if (deferredBackends.contains(id)) {
+                agreedAccesses.addAll(state.accesses());
+                agreedIdentities.addAll(state.identities());
+            }
+        });
+        appliedState = new PactState(agreedAccesses, agreedIdentities).withoutSecrets();
         startupReconciled = true;
         startedTransactions.keySet().forEach(recoveryStates::remove);
+        startedTransactions.keySet().forEach(deferredChecks::remove);
 
-        log.info(
-                "Successfully applied desired state to all backends"
-        );
+        log.info("Reconciled desired state: applied_backends={} deferred_backends={}",
+                startedTransactions.size(), deferredBackends);
     }
 
     public synchronized void restoreAppliedState(PactState restoredState)

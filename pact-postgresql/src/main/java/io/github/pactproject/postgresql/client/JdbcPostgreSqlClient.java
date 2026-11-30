@@ -4,6 +4,7 @@ import io.github.pactproject.postgresql.PostgreSqlConfig;
 import io.github.pactproject.postgresql.PostgreSqlReconciliationMode;
 import io.github.pactproject.postgresql.api.PostgreSqlClient;
 import io.github.pactproject.postgresql.api.PostgreSqlClientException;
+import io.github.pactproject.postgresql.api.ForeignServerWriteProgress;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
@@ -15,6 +16,8 @@ import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.RoutineSignature;
 import io.github.pactproject.postgresql.model.Privilege;
+import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.postgresql.sync.GrantDiff;
 
 import java.net.URLEncoder;
@@ -269,6 +272,7 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                 verifyAuthoritativeSuperuser(connection);
                 connection.setReadOnly(true);
                 JdbcReferences.identities(connection, identities);
+                JdbcRoleMemberships.plan(connection, config, identities, true);
             } catch (SQLException | RuntimeException e) {
                 throw new PostgreSqlClientException("Failed to validate PostgreSQL identity references", e);
             }
@@ -312,36 +316,44 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
             previousByPrincipal.put(identity.principal(), identity);
         }
 
+        inIdentityTransaction("reconcile PostgreSQL identities", connection -> {
+            var memberships = JdbcRoleMemberships.plan(connection, config, desired, true);
+            List<Identity> ordered = desired.stream().sorted(java.util.Comparator.comparing(Identity::principal)).toList();
+            for (Identity identity : ordered) {
+                reconcileIdentity(connection, previousByPrincipal.get(identity.principal()), identity);
+            }
+            JdbcRoleMemberships.apply(connection, config, desired, memberships);
+        });
+    }
+
+    @Override
+    public void restoreRoleMemberships(Set<Identity> identities) throws PostgreSqlClientException {
+        if (identities.isEmpty()) return;
+        inIdentityTransaction("restore PostgreSQL role memberships", connection -> {
+            var memberships = JdbcRoleMemberships.plan(connection, config, identities, false);
+            JdbcRoleMemberships.apply(connection, config, identities, memberships);
+        });
+    }
+
+    private void inIdentityTransaction(String operation, IdentityOperation work) throws PostgreSqlClientException {
         try (Connection connection = connectConfiguredDatabase()) {
             verifyAuthoritativeSuperuser(connection);
             connection.setAutoCommit(false);
             try {
-                List<Identity> ordered = desired.stream()
-                        .sorted(java.util.Comparator.comparing(
-                                Identity::principal
-                        ))
-                        .toList();
-                for (Identity identity : ordered) {
-                    reconcileIdentity(
-                            connection,
-                            previousByPrincipal.get(identity.principal()),
-                            identity
-                    );
-                }
+                work.run(connection);
                 connection.commit();
-            }
-            catch (SQLException | RuntimeException e) {
+                log.debug("phase=identity_sync result=committed operation={}", operation);
+            } catch (SQLException | RuntimeException e) {
                 rollback(connection, e);
                 throw e;
             }
-        }
-        catch (SQLException e) {
-            throw new PostgreSqlClientException(
-                    "Failed to reconcile PostgreSQL identities",
-                    e
-            );
+        } catch (SQLException | RuntimeException e) {
+            throw new PostgreSqlClientException("Failed to " + operation, e);
         }
     }
+
+    @FunctionalInterface
+    private interface IdentityOperation { void run(Connection connection) throws SQLException; }
 
     @Override
     public void validateOwnerships(Set<Ownership> desired, Set<String> ensuredRoles)
@@ -363,6 +375,77 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
     private void requireOwnershipMode() throws PostgreSqlClientException {
         if (config.reconciliationMode() != PostgreSqlReconciliationMode.AUTHORITATIVE) {
             throw new PostgreSqlClientException("PostgreSQL ownership requires authoritative reconciliation mode");
+        }
+    }
+
+    @Override
+    public void validateForeignServerAccess(Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
+            Set<ForeignServerScope> transitionScope, Set<Identity> identities,
+            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress) throws PostgreSqlClientException {
+        if ((!mappings.isEmpty() || !usages.isEmpty() || !transitionScope.isEmpty())
+                && config.reconciliationMode() != PostgreSqlReconciliationMode.AUTHORITATIVE) {
+            throw new PostgreSqlClientException("PostgreSQL foreign-server mappings and USAGE require authoritative reconciliation mode");
+        }
+        Set<String> ensuredRoles = identities.stream().filter(Identity::ensure).map(Identity::principal)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        Set<String> databases = new java.util.TreeSet<>();
+        mappings.forEach(value -> databases.add(value.database()));
+        usages.forEach(value -> databases.add(value.database()));
+        transitionScope.forEach(value -> databases.add(value.database()));
+        for (String database : databases) {
+            boolean required = mappings.stream().anyMatch(value -> database.equals(value.database()))
+                    || usages.stream().anyMatch(value -> database.equals(value.database()));
+            try (Connection connection = connectScopeDatabase(database, required)) {
+                if (connection == null) continue;
+                verifyAuthoritativeSuperuser(connection);
+                connection.setReadOnly(true);
+                Set<ForeignServerMapping> dbMappings = mappings.stream().filter(value -> database.equals(value.database()))
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                Set<ForeignServerScope> dbUsages = usages.stream().filter(value -> database.equals(value.database()))
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                Set<ForeignServerScope> dbScope = transitionScope.stream().filter(value -> database.equals(value.database()))
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                JdbcForeignServers.validate(connection, dbMappings, dbUsages, dbScope, ensuredRoles, knownOwnedMappings, progress);
+            } catch (SQLException | RuntimeException e) {
+                throw new PostgreSqlClientException("Failed to validate PostgreSQL foreign-server access in database '"
+                        + database + "'", e);
+            }
+        }
+    }
+
+    @Override
+    public void synchronizeForeignServerAccess(Set<ForeignServerScope> transitionScope,
+            Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
+            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress)
+            throws PostgreSqlClientException {
+        validateForeignServerAccess(mappings, usages, transitionScope, Set.of(), knownOwnedMappings, progress);
+        Set<String> databases = transitionScope.stream().map(ForeignServerScope::database)
+                .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
+        for (String database : databases) {
+            boolean required = mappings.stream().anyMatch(value -> database.equals(value.database()))
+                    || usages.stream().anyMatch(value -> database.equals(value.database()));
+            try (Connection connection = connectScopeDatabase(database, required)) {
+                if (connection == null) continue;
+                verifyAuthoritativeSuperuser(connection);
+                connection.setAutoCommit(false);
+                try {
+                    try (Statement statement = connection.createStatement()) {
+                        statement.execute("SET LOCAL search_path TO pg_catalog");
+                    }
+                    var pendingMappings = JdbcForeignServers.synchronize(connection, database, transitionScope, mappings, usages,
+                            knownOwnedMappings, progress);
+                    pendingMappings.forEach(progress::mappingAttempted);
+                    transitionScope.stream().filter(scope -> database.equals(scope.database()))
+                            .forEach(progress::scopeAttempted);
+                    connection.commit();
+                } catch (SQLException | RuntimeException e) {
+                    rollback(connection, e);
+                    throw e;
+                }
+            } catch (SQLException | RuntimeException e) {
+                throw new PostgreSqlClientException("Failed to reconcile PostgreSQL foreign-server access in database '"
+                        + database + "'", e);
+            }
         }
     }
 
@@ -1544,6 +1627,8 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
     static String quoteIdentifier(String identifier) {
         return "\"" + identifier.replace("\"", "\"\"") + "\"";
     }
+
+    static String quoteLiteral(String value) throws SQLException { return quotePassword(value); }
 
     private static void rollback(Connection connection, Throwable failure) {
         try {

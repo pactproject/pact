@@ -31,6 +31,7 @@ public final class ElasticsearchBackend implements Backend {
     @Override public void validateIdentities(java.util.Set<Identity> identities) throws ValidationException {
         for (var identity : identities) {
             if (!id.equals(identity.backendId())) throw new ValidationException("Identity backend does not match Elasticsearch backend '" + id + "'");
+            if (identity.roleMemberships().isPresent()) throw new ValidationException("Elasticsearch identities do not support roleMemberships");
         }
     }
 
@@ -42,6 +43,7 @@ public final class ElasticsearchBackend implements Backend {
 
     @Override public BackendTransaction prepareTransaction(PactState previous, PactState desired,
             java.util.Set<PactState> recoveryStates) throws BackendException {
+        validateIdentities(desired.identities());
         try {
             var recoveryRoles = new TreeMap<String, java.util.Set<String>>();
             for (var recovery : recoveryStates) {

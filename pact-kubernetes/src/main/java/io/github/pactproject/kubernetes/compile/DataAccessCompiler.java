@@ -4,6 +4,7 @@ import io.github.pactproject.api.Access;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
+import io.github.pactproject.api.RoleMembership;
 import io.github.pactproject.api.value.Value;
 
 import java.util.ArrayList;
@@ -12,6 +13,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 public final class DataAccessCompiler
@@ -71,7 +73,8 @@ public final class DataAccessCompiler
                                 "backends",
                                 "name",
                                 "ensure",
-                                "passwordSecretRef"
+                                "passwordSecretRef",
+                                "roleMemberships"
                         ).contains(field)) {
                     throw invalid(
                             "Unsupported DataAccess identity field: " + key
@@ -91,6 +94,9 @@ public final class DataAccessCompiler
             String source = passwordSource(
                     declaration.get("passwordSecretRef")
             );
+            Optional<Set<RoleMembership>> memberships = declaration.containsKey("roleMemberships")
+                    ? Optional.of(roleMemberships(declaration.get("roleMemberships")))
+                    : Optional.empty();
             for (String backendId : backendIds) {
                 Identity identity = new Identity(
                         backendId,
@@ -98,7 +104,8 @@ public final class DataAccessCompiler
                         ensure,
                         source,
                         null,
-                        null
+                        null,
+                        memberships
                 );
                 String key = backendId + "\u0000" + principal;
                 Identity previous = result.putIfAbsent(key, identity);
@@ -112,6 +119,35 @@ public final class DataAccessCompiler
             }
         }
         return Set.copyOf(result.values());
+    }
+
+    private Set<RoleMembership> roleMemberships(Object value)
+    {
+        if (!(value instanceof List<?> entries)) {
+            throw invalid("DataAccess identity.roleMemberships must be an array");
+        }
+        var memberships = new HashSet<RoleMembership>();
+        for (Object entry : entries) {
+            if (!(entry instanceof Map<?, ?> fields)
+                    || !Set.of("role", "inherit", "set").containsAll(fields.keySet())
+                    || !(fields.get("role") instanceof String role) || role.isBlank() || role.indexOf('\0') >= 0) {
+                throw invalid("Each roleMemberships entry requires a role name and accepts only inherit and set");
+            }
+            memberships.add(new RoleMembership(role, membershipOption(fields, "inherit", true),
+                    membershipOption(fields, "set", false)));
+        }
+        return Set.copyOf(memberships);
+    }
+
+    private boolean membershipOption(Map<?, ?> fields, String field, boolean defaultValue)
+    {
+        if (!fields.containsKey(field)) {
+            return defaultValue;
+        }
+        if (!(fields.get(field) instanceof Boolean value)) {
+            throw invalid("DataAccess identity.roleMemberships." + field + " must be a boolean");
+        }
+        return value;
     }
 
     private Set<String> identityBackends(Map<?, ?> declaration) {
@@ -140,14 +176,28 @@ public final class DataAccessCompiler
             return null;
         }
         if (!(value instanceof Map<?, ?> reference)
-                || !reference.keySet().equals(Set.of("name", "key"))) {
+                || !(reference.keySet().equals(Set.of("name", "key"))
+                || reference.keySet().equals(Set.of("name", "key", "namespace")))) {
             throw invalid(
-                    "DataAccess identity.passwordSecretRef must contain only name and key"
+                    "DataAccess identity.passwordSecretRef requires name and key and accepts an optional namespace"
             );
         }
         String name = requiredString(reference, "name");
         String key = requiredString(reference, "key");
-        return name + "/" + key;
+        if (name.length() > 253 || !name.matches("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")) {
+            throw invalid("DataAccess identity.passwordSecretRef.name must be a Kubernetes Secret name");
+        }
+        if (key.contains("/")) {
+            throw invalid("DataAccess identity.passwordSecretRef.key cannot contain '/'");
+        }
+        if (!reference.containsKey("namespace")) {
+            return name + "/" + key;
+        }
+        String namespace = requiredString(reference, "namespace");
+        if (namespace.length() > 63 || !namespace.matches("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")) {
+            throw invalid("DataAccess identity.passwordSecretRef.namespace must be a Kubernetes namespace name");
+        }
+        return namespace + "/" + name + "/" + key;
     }
 
     private String requiredString(Map<?, ?> values, String field)

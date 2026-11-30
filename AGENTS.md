@@ -82,9 +82,11 @@ These instructions cover both new backends and changes to existing plugins.
   other than `users` pass through as typed attributes. Target lists expand to
   a Cartesian product of concrete targets. New plugins should work through
   this generic path with arbitrary IDs.
-- Kubernetes `spec.identities` is independent of grants. Secret references are
-  resolved in the DataAccess namespace; resource-version changes trigger
-  rotation on resync. Secret RBAC should use named `get` with `resourceNames`,
+- Kubernetes `spec.identities` is independent of grants. Secret references default
+  to the DataAccess namespace. A cross-namespace lookup requires an explicit
+  `passwordSecretRef.namespace` and the target Secret's
+  `<group>/password-secret-from` annotation allowing the source namespace.
+  Resource-version changes trigger rotation on resync. Secret RBAC should use named `get` with `resourceNames`,
   not cluster-wide Secret listing/watching. Identity ownership is exclusive
   across DataAccess resources for each backend/principal.
 - Explicit identities default to `ensure: true`; `ensure: false` requires an
@@ -102,8 +104,11 @@ These instructions cover both new backends and changes to existing plugins.
   Removing one declaration must retain access still requested by another.
 - Core groups both accesses and identities by backend ID, rejects unknown IDs,
   and skips equal previous/desired states after a successful startup reconciliation.
-  The startup pass reapplies the current source declaration for every participating
-  backend even when it equals restored state; restoration itself remains read-only.
+  The startup pass reconciles current declarations for every available participating
+  backend even when they equal restored state; restoration remains read-only.
+  If a rejected DataAccess has an agreed snapshot, retain that snapshot. Defer a
+  backend when the retained snapshot cannot be prepared safely, and retry it
+  once the required reference is available.
   Only IDs present in previous or desired state or retained recovery scope
   participate; an unused configured backend is not sent an empty state at startup.
   Kubernetes can opt into periodic forced reconciliation with
@@ -111,6 +116,8 @@ These instructions cover both new backends and changes to existing plugins.
   and Secrets and runs serially with events; never reapply cached successful
   declarations instead of current source. Forced passes bypass equality but
   preserve participating scope and prepare/apply/compensation.
+  Periodic reads use current declarations for healthy resources and retain only
+  the agreed declarations needed for failed or deferred resources.
   Successful transitions retain secret-free applied state; failed
   transitions do not advance it. Restore is startup-only.
 
@@ -183,8 +190,8 @@ Implementation rules:
   declaration even if it equals the previous agreed state or is empty. Core
   retains secret-free states from every uncertain transition as cleanup scope;
   do not replace the desired target with those states or merge their grants into
-  desired permissions. After successful startup reconciliation, only failed
-  compensation and explicit forced reconciliation override the equality shortcut.
+  desired permissions. Failed compensation, deferred reconciliation, and
+  explicit forced reconciliation override the equality shortcut.
 - `prepareTransaction(previous, desired, recoveryStates)` must remain read-only
   and retain recovery scopes for both application and its compensation. The API
   default explicitly rejects non-empty recovery scopes unless a plugin supports
@@ -325,9 +332,8 @@ Implementation rules:
   exact argument signatures, including `()`; resolve overloads through catalogs.
   Privileges at different hierarchy levels are independent.
 - Default `reconciliation-mode: authoritative` requires superuser authority
-  and reconciles direct
-  ACLs across grantors, using `SET ROLE` and cascading revokes. It does not remove
-  object ownership or role membership. Built-in PUBLIC privileges participate
+  and reconciles direct ACLs across grantors, using `SET ROLE` and cascading
+  revokes. Explicit ownership and role membership have separate scopes. Built-in PUBLIC privileges participate
   as ordinary ACLs; remove them when undeclared. The removed
   `preserve-default-public-privileges` key must fail config validation.
 - Explicit `grantor` retains the compatibility scope: only ACLs issued by the
@@ -343,6 +349,14 @@ Implementation rules:
   Identity changes precede grants and are not reversed by grant compensation.
   JDBC reconciliation is atomic per database, not across databases. Check actual
   ACL results: successful SQL execution alone does not prove a grant took effect.
+- Explicit Kubernetes `spec.identities[].roleMemberships` manages direct role
+  membership cluster-wide in authoritative mode on PostgreSQL 16 or later.
+  Omitted fields or identities leave membership alone. `[]` clears direct
+  memberships within scope. The optional `role-membership-allowlist` limits both
+  grants and revokes; with the key omitted, all direct memberships of an opted-in
+  identity participate across grantors. Preserve alternate inheritance paths and
+  protect dependent grants outside the transition. Reapply previous explicit
+  membership during compensation only for members included in attempted writes.
 
 ### Artifact Keeper
 

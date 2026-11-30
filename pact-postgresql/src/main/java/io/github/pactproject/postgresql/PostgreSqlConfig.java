@@ -1,20 +1,23 @@
 package io.github.pactproject.postgresql;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 public record PostgreSqlConfig(
         String jdbcUrl,
         String username,
         String password,
-        PostgreSqlReconciliationMode reconciliationMode
+        PostgreSqlReconciliationMode reconciliationMode,
+        Optional<Set<String>> roleMembershipAllowlist
 ) {
     private static final Set<String> SUPPORTED_KEYS =
             Set.of(
                     "jdbc-url",
                     "username",
                     "password",
-                    "reconciliation-mode"
+                    "reconciliation-mode",
+                    "role-membership-allowlist"
             );
 
     public PostgreSqlConfig {
@@ -35,6 +38,21 @@ public record PostgreSqlConfig(
                     "PostgreSQL jdbc-url must use the jdbc:postgresql scheme"
             );
         }
+        roleMembershipAllowlist = roleMembershipAllowlist.map(Set::copyOf);
+        roleMembershipAllowlist.ifPresent(roles -> {
+            for (String role : roles) {
+                if (role.isBlank() || role.indexOf('\0') >= 0) {
+                    throw new IllegalArgumentException("role-membership-allowlist requires one non-blank PostgreSQL role name per line");
+                }
+            }
+        });
+        if (roleMembershipAllowlist.isPresent() && reconciliationMode != PostgreSqlReconciliationMode.AUTHORITATIVE) {
+            throw new IllegalArgumentException("role-membership-allowlist requires PostgreSQL authoritative reconciliation");
+        }
+    }
+
+    public PostgreSqlConfig(String jdbcUrl, String username, String password, PostgreSqlReconciliationMode mode) {
+        this(jdbcUrl, username, password, mode, Optional.empty());
     }
 
     public PostgreSqlConfig(String jdbcUrl, String username, String password) {
@@ -58,7 +76,9 @@ public record PostgreSqlConfig(
                 config.get("jdbc-url"),
                 config.get("username"),
                 config.get("password"),
-                parseMode(config.get("reconciliation-mode"))
+                parseMode(config.get("reconciliation-mode")),
+                Optional.ofNullable(config.get("role-membership-allowlist"))
+                        .map(value -> Set.copyOf(value.lines().toList()))
         );
     }
 
@@ -78,6 +98,7 @@ public record PostgreSqlConfig(
 
     @Override public String toString() {
         return "PostgreSqlConfig[jdbcUrl=" + io.github.pactproject.api.DiagnosticSanitizer.redact(jdbcUrl, password)
-                + ", username=" + username + ", password=[REDACTED], reconciliationMode=" + reconciliationMode + "]";
+                + ", username=" + username + ", password=[REDACTED], reconciliationMode=" + reconciliationMode
+                + ", roleMembershipAllowlist=" + roleMembershipAllowlist + "]";
     }
 }

@@ -1,12 +1,16 @@
 package io.github.pactproject.postgresql;
 
 import io.github.pactproject.api.Access;
+import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.SecretValue;
 import io.github.pactproject.api.exception.BackendOperationException;
 import io.github.pactproject.api.value.Value;
+import io.github.pactproject.core.PactCore;
+import io.github.pactproject.core.exception.ApplyException;
+import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
 import io.github.pactproject.postgresql.client.JdbcPostgreSqlClient;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.GrantTarget;
@@ -26,7 +30,9 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -45,6 +51,218 @@ class PostgreSqlLiveIntegrationTest {
     private static final String FUNCTION = "increment";
     private static final String INITIAL_PASSWORD = "PactIt-initial-password";
     private static final String UPDATED_PASSWORD = "PactIt-updated-password";
+
+    @Test
+    void roleMembershipsReconcileAcrossGrantorsWithOptionalAllowlistAndPreserveOmittedScope() throws Exception {
+        try (var fixture = new MembershipFixture()) {
+            fixture.grant(fixture.readers, fixture.grantor, " WITH ADMIN TRUE");
+            fixture.grant(fixture.readers, fixture.member, "");
+            fixture.grant(fixture.readers, fixture.member, " GRANTED BY " + quoteIdentifier(fixture.grantor));
+            fixture.grant(fixture.writers, fixture.member, "");
+            fixture.grant(fixture.readers, fixture.other, "");
+
+            var config = fixture.config;
+            var allowlisted = new PostgreSqlConfig(config.jdbcUrl(), config.username(), config.password(),
+                    config.reconciliationMode(), Optional.of(Set.of(fixture.readers)));
+            var optedOut = roleMembershipState(List.of(member(fixture.member, false, null)));
+            var clear = roleMembershipState(List.of(member(fixture.member, false, List.of())));
+            var inheritOnly = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.readers)))));
+            var setOnly = roleMembershipState(List.of(member(fixture.member, false, List.of(
+                    Map.of("role", fixture.readers, "inherit", false, "set", true)))));
+            try (var core = new PactCore(List.of(new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(allowlisted))))) {
+                core.apply(optedOut);
+                assertEquals(2, fixture.memberships(fixture.readers, fixture.member));
+                core.apply(clear);
+                assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
+                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
+                assertEquals(1, fixture.memberships(fixture.readers, fixture.other));
+
+                core.apply(inheritOnly);
+                assertTrue(fixture.hasRole(fixture.member, fixture.readers, "USAGE"));
+                assertFalse(fixture.hasRole(fixture.member, fixture.readers, "SET"));
+                core.apply(setOnly);
+                assertFalse(fixture.hasRole(fixture.member, fixture.readers, "USAGE"));
+                assertTrue(fixture.hasRole(fixture.member, fixture.readers, "SET"));
+                core.reapply(setOnly);
+                assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
+
+                core.apply(optedOut);
+                core.apply(PactState.empty());
+                assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
+                assertThrows(ApplyException.class, () -> core.apply(roleMembershipState(List.of(
+                        member(fixture.member, false, List.of(Map.of("role", fixture.writers)))))));
+                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
+            }
+
+            new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config)).apply(clear);
+            assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
+            assertEquals(0, fixture.memberships(fixture.writers, fixture.member));
+            assertEquals(1, fixture.memberships(fixture.readers, fixture.other));
+        }
+    }
+
+    @Test
+    void revokingDirectMembershipRemovesItsInheritedPathButKeepsOtherPaths() throws Exception {
+        try (var fixture = new MembershipFixture();
+             var core = new PactCore(List.of(new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config))))) {
+            fixture.grant(fixture.writers, fixture.readers, " WITH INHERIT TRUE");
+            fixture.grant(fixture.readers, fixture.other, " WITH INHERIT TRUE");
+            var throughReaders = Map.of("role", fixture.readers);
+            var directWriters = Map.of("role", fixture.writers);
+            core.apply(roleMembershipState(List.of(member(fixture.member, false, List.of(throughReaders)))));
+            assertEquals(0, fixture.memberships(fixture.writers, fixture.member));
+            assertTrue(fixture.hasRole(fixture.member, fixture.writers, "USAGE"));
+
+            core.apply(roleMembershipState(List.of(member(fixture.member, false, List.of()))));
+            assertFalse(fixture.hasRole(fixture.member, fixture.writers, "USAGE"));
+            assertTrue(fixture.hasRole(fixture.other, fixture.writers, "USAGE"));
+            assertEquals(1, fixture.memberships(fixture.writers, fixture.readers));
+
+            core.apply(roleMembershipState(List.of(member(fixture.member, false, List.of(throughReaders, directWriters)))));
+            core.apply(roleMembershipState(List.of(member(fixture.member, false, List.of(directWriters)))));
+            assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
+            assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
+            assertTrue(fixture.hasRole(fixture.member, fixture.writers, "USAGE"));
+        }
+    }
+
+    @Test
+    void roleMembershipPreparationRejectsMissingRolesCyclesAndOutOfScopeDependenciesBeforeWrites() throws Exception {
+        try (var fixture = new MembershipFixture()) {
+            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config));
+            String newMember = fixture.fresh;
+            var missing = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", newMember + "_missing")))));
+            assertThrows(BackendOperationException.class, () -> backend.apply(missing));
+            assertFalse(fixture.roleExists(newMember));
+
+            fixture.grant(fixture.readers, fixture.writers, "");
+            var cycle = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", fixture.readers))),
+                    member(fixture.readers, false, List.of(Map.of("role", fixture.writers)))));
+            assertThrows(BackendOperationException.class, () -> backend.apply(cycle));
+            assertFalse(fixture.roleExists(newMember));
+
+            fixture.grant(fixture.readers, fixture.grantor, " WITH ADMIN TRUE");
+            fixture.grant(fixture.readers, fixture.member, " GRANTED BY " + quoteIdentifier(fixture.grantor));
+            var blocked = roleMembershipState(List.of(member(newMember, true, null), member(fixture.grantor, false, List.of())));
+            assertThrows(BackendOperationException.class, () -> backend.apply(blocked));
+            assertFalse(fixture.roleExists(newMember));
+            assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
+
+            var valid = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", fixture.readers))),
+                    member(fixture.grantor, false, List.of()), member(fixture.member, false, List.of())));
+            var transaction = backend.prepareTransaction(PactState.empty(), valid);
+            assertFalse(fixture.roleExists(newMember));
+            assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
+            transaction.apply();
+            assertTrue(fixture.roleExists(newMember));
+            assertEquals(1, fixture.memberships(fixture.readers, newMember));
+            assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
+            assertEquals(0, fixture.memberships(fixture.readers, fixture.grantor));
+        }
+    }
+
+    @Test
+    void restoresPreviouslyDeclaredMembershipsAfterAnotherBackendFails() throws Exception {
+        try (var fixture = new MembershipFixture()) {
+            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config));
+            Backend later = new Backend() {
+                public String id() { return "zz-failure"; }
+                public void apply(PactState state) throws BackendOperationException {
+                    if (!state.accesses().isEmpty()) throw new BackendOperationException("Synthetic apply failure");
+                }
+            };
+            var old = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.readers)))));
+            var changed = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.writers))),
+                    member(fixture.other, false, List.of(Map.of("role", fixture.writers)))));
+            try (var core = new PactCore(List.of(backend, later))) {
+                core.apply(old);
+                var failure = new Access("probe", new Resource(later.id(), Map.of("name", "resource")), Map.of());
+                assertThrows(ApplyException.class, () -> core.apply(new PactState(Set.of(failure), changed.identities())));
+                assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
+                assertEquals(0, fixture.memberships(fixture.writers, fixture.member));
+                assertEquals(1, fixture.memberships(fixture.writers, fixture.other), "No previous constraint for this identity");
+                core.apply(changed);
+                assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
+                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
+                core.apply(PactState.empty());
+                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
+            }
+        }
+    }
+
+    private static PactState roleMembershipState(List<Map<String, ?>> identities) {
+        return new DataAccessCompiler().compile(List.of(Map.of("resources", List.of(), "identities", identities)));
+    }
+
+    private static Map<String, ?> member(String name, boolean ensure, List<Map<String, ?>> memberships) {
+        var declaration = new HashMap<String, Object>(Map.of("name", name, "backend", BACKEND_ID, "ensure", ensure));
+        if (memberships != null) declaration.put("roleMemberships", memberships);
+        return declaration;
+    }
+
+    private static final class MembershipFixture implements AutoCloseable {
+        final PostgreSqlConfig config = lifecycleConfig();
+        final String suffix = UUID.randomUUID().toString().replace("-", "");
+        final String readers = "Pact Read \"" + suffix;
+        final String writers = "pact_write_" + suffix;
+        final String member = "pact_member_" + suffix;
+        final String other = "pact_other_" + suffix;
+        final String grantor = "pact_grantor_" + suffix;
+        final String fresh = "pact_fresh_" + suffix;
+
+        MembershipFixture() throws SQLException {
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                for (String role : List.of(readers, writers, member, other, grantor)) {
+                    statement.execute("CREATE ROLE " + quoteIdentifier(role) + " NOLOGIN");
+                }
+            }
+        }
+
+        void grant(String role, String grantee, String options) throws SQLException {
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                statement.execute("GRANT " + quoteIdentifier(role) + " TO " + quoteIdentifier(grantee) + options);
+            }
+        }
+
+        int memberships(String role, String grantee) throws SQLException {
+            try (var connection = adminConnection(config); var query = connection.prepareStatement("""
+                    SELECT count(*) FROM pg_catalog.pg_auth_members a
+                    JOIN pg_catalog.pg_roles r ON r.oid = a.roleid
+                    JOIN pg_catalog.pg_roles m ON m.oid = a.member
+                    WHERE r.rolname = ? AND m.rolname = ?
+                    """)) {
+                query.setString(1, role);
+                query.setString(2, grantee);
+                try (var rows = query.executeQuery()) { rows.next(); return rows.getInt(1); }
+            }
+        }
+
+        boolean hasRole(String grantee, String role, String option) throws SQLException {
+            try (var connection = adminConnection(config); var query = connection.prepareStatement(
+                    "SELECT pg_catalog.pg_has_role(CAST(? AS name), CAST(? AS name), ?)")) {
+                query.setString(1, grantee);
+                query.setString(2, role);
+                query.setString(3, option);
+                try (var rows = query.executeQuery()) { rows.next(); return rows.getBoolean(1); }
+            }
+        }
+
+        boolean roleExists(String role) throws SQLException {
+            try (var connection = adminConnection(config); var query = connection.prepareStatement(
+                    "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?")) {
+                query.setString(1, role);
+                try (var rows = query.executeQuery()) { return rows.next(); }
+            }
+        }
+
+        @Override public void close() throws SQLException {
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                for (String role : List.of(fresh, member, grantor, other, writers, readers)) {
+                    statement.execute("DROP ROLE IF EXISTS " + quoteIdentifier(role));
+                }
+            }
+        }
+    }
 
     @Test
     void recreatedTableHasNewOidAndNameBoundGrantsRepairOnlyWhenReconciled() throws Exception {

@@ -1,6 +1,7 @@
 package io.github.pactproject.app;
 
 import io.github.pactproject.api.ManagedStateProvider;
+import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.StateProvider;
 import io.github.pactproject.api.StateReconciler;
 import io.github.pactproject.api.exception.StateReconciliationException;
@@ -18,6 +19,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
 
@@ -182,20 +184,27 @@ public final class PactApplication
             managedStateProvider.start(
                     new StateReconciler() {
                         @Override
-                        public void reapply(io.github.pactproject.api.PactState state)
+                        public void reconcile(PactState state, Set<String> deferredBackends, boolean force)
                                 throws StateReconciliationException
                         {
                             try {
-                                core.reapply(state);
+                                core.reconcile(state, deferredBackends, force);
                             }
                             catch (CoreException e) {
-                                throw new StateReconciliationException("Failed to reapply desired state", e);
+                                throw new StateReconciliationException("Failed to reconcile desired state", e);
                             }
                         }
 
                         @Override
+                        public void reapply(PactState state)
+                                throws StateReconciliationException
+                        {
+                            reconcile(state, Set.of(), true);
+                        }
+
+                        @Override
                         public void restoreAppliedState(
-                                io.github.pactproject.api.PactState state)
+                                PactState state)
                                 throws StateReconciliationException
                         {
                             try {
@@ -211,18 +220,10 @@ public final class PactApplication
 
                         @Override
                         public void apply(
-                                io.github.pactproject.api.PactState state)
+                                PactState state)
                                 throws StateReconciliationException
                         {
-                            try {
-                                core.apply(state);
-                            }
-                            catch (CoreException e) {
-                                throw new StateReconciliationException(
-                                        "Failed to reconcile desired state",
-                                        e
-                                );
-                            }
+                            reconcile(state, Set.of(), false);
                         }
                     }
             );

@@ -264,6 +264,25 @@ class PactCoreTest {
     }
 
     @Test
+    void deferredBackendKeepsItsAgreedStateAndRetriesEvenWhenRestoredStateIsEqual() throws Exception {
+        var registry = new TestBackend("registry");
+        var search = new TestBackend("search");
+        var core = new PactCore(List.of(registry, search));
+        var restored = access("alice", "search", "index", "logs");
+        core.restoreAppliedState(state(restored));
+        var independent = access("bob", "registry", "repository", "images");
+        core.reconcile(state(independent), Set.of("search"), true);
+        assertEquals(state(independent), registry.currentState());
+        assertEquals(0, search.applyCount());
+
+        core.apply(state(independent, restored));
+        core.apply(state(independent, restored));
+        assertEquals(state(restored), search.currentState());
+        assertEquals(1, search.applyCount());
+        assertEquals(1, registry.applyCount());
+    }
+
+    @Test
     void preparesChangedBackendsBeforeApplyingAny() throws Exception {
         var operations = new ArrayList<String>();
         var core = new PactCore(

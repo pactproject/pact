@@ -16,6 +16,8 @@ import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.Privilege;
 import io.github.pactproject.postgresql.model.RoutineSignature;
+import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignServerScope;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -42,8 +44,15 @@ public final class GrantCompiler {
         Set<DefaultPrivilegeScope> defaultScopes = new HashSet<>();
         Set<DefaultPrivilegeOverride> overrides = new HashSet<>();
         Map<GrantTarget, String> owners = new java.util.HashMap<>();
+        Map<ForeignServerScope, ForeignServerMapping> mappings = new java.util.HashMap<>();
+        Set<ForeignServerScope> serverScope = new HashSet<>();
+        Set<ForeignServerScope> serverUsages = new HashSet<>();
 
         for (Access access : state.accesses()) {
+            if (access.resource().target().containsKey("foreignServer")) {
+                serverScope.add(compileForeignServerAccess(access, backendId, mappings, serverUsages));
+                continue;
+            }
             GrantTarget target = target(access, backendId);
             if (access.principal().isBlank()) {
                 throw new IllegalArgumentException(
@@ -147,16 +156,83 @@ public final class GrantCompiler {
                 defaultScopes,
                 overrides,
                 owners.entrySet().stream().map(entry -> new Ownership(entry.getKey(), entry.getValue()))
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet())
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet()),
+                Set.copyOf(mappings.values()),
+                serverUsages,
+                serverScope
         );
     }
 
     public static Set<String> databases(PactState state, String backendId) {
         Set<String> result = new HashSet<>();
         for (Access access : state.accesses()) {
+            if (access.resource().target().containsKey("foreignServer")) continue;
             result.add(target(access, backendId).database());
         }
         return Set.copyOf(result);
+    }
+
+    private static ForeignServerScope compileForeignServerAccess(Access access, String backendId,
+            Map<ForeignServerScope, ForeignServerMapping> mappings, Set<ForeignServerScope> usages) {
+        if (!backendId.equals(access.resource().backendId())) {
+            throw new IllegalArgumentException("Access backend '" + access.resource().backendId()
+                    + "' does not match PostgreSQL backend '" + backendId + "'");
+        }
+        Map<String, String> target = access.resource().target();
+        if (!target.keySet().equals(Set.of("database", "foreignServer"))) {
+            throw new IllegalArgumentException("PostgreSQL foreignServer targets require exactly database and foreignServer");
+        }
+        String database = target.get("database"), server = target.get("foreignServer");
+        if (database == null || database.isBlank() || server == null || server.isBlank()
+                || "*".equals(database) || "*".equals(server)) {
+            throw new IllegalArgumentException("PostgreSQL database and foreignServer targets must be exact non-blank names");
+        }
+        for (String identifier : java.util.List.of(database, server, access.principal())) {
+            if (identifier.isBlank() || identifier.indexOf('\0') >= 0
+                    || identifier.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 63) {
+                throw new IllegalArgumentException("PostgreSQL foreignServer identifiers must fit a native name");
+            }
+        }
+        if ("PUBLIC".equals(access.principal())) {
+            throw new IllegalArgumentException("PostgreSQL foreignServer access requires a named local role");
+        }
+        for (String attribute : access.attributes().keySet()) {
+            if (!Set.of("permissions", "userMapping").contains(attribute)) {
+                throw new IllegalArgumentException("Unsupported PostgreSQL foreignServer access field: " + attribute);
+            }
+        }
+        var key = new ForeignServerScope(database, server, access.principal());
+        Value mappingValue = access.attributes().get("userMapping");
+        if (mappingValue != null) {
+            ObjectValue mapping = objectValue(mappingValue, "userMapping");
+            if (!mapping.values().keySet().equals(Set.of("remoteUser"))
+                    || !(mapping.values().get("remoteUser") instanceof StringValue remoteUser)
+                    || remoteUser.value().isBlank() || remoteUser.value().indexOf('\0') >= 0) {
+                throw new IllegalArgumentException("PostgreSQL userMapping.remoteUser must be a non-blank string");
+            }
+            ForeignServerMapping compiled = new ForeignServerMapping(database, server, access.principal(), remoteUser.value());
+            ForeignServerMapping previous = mappings.putIfAbsent(key, compiled);
+            if (previous != null && !previous.equals(compiled)) {
+                throw new IllegalArgumentException("Conflicting PostgreSQL user mappings for " + database + "/" + server + "/" + access.principal());
+            }
+        }
+        Value permissionsValue = access.attributes().get("permissions");
+        if (permissionsValue != null) {
+            ObjectValue permissions = objectValue(permissionsValue, "permissions");
+            if (!permissions.values().keySet().equals(Set.of("foreignServer"))) {
+                throw new IllegalArgumentException("PostgreSQL foreignServer targets support only permissions.foreignServer");
+            }
+            for (String permission : privilegeNames(permissions.values().get("foreignServer"), GrantLevel.DATABASE)) {
+                if (!"USAGE".equalsIgnoreCase(permission)) {
+                    throw new IllegalArgumentException("Unsupported PostgreSQL foreignServer privilege: " + permission);
+                }
+                usages.add(key);
+            }
+        }
+        if (mappingValue == null && permissionsValue == null) {
+            throw new IllegalArgumentException("PostgreSQL foreignServer access requires userMapping or permissions.foreignServer");
+        }
+        return key;
     }
 
     private static GrantTarget target(Access access, String backendId) {

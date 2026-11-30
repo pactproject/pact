@@ -503,6 +503,15 @@ class ElasticsearchBackendTest {
     }
 
     @Test
+    void rejectsExplicitPostgreSqlRoleMembershipEvenWhenEmpty() {
+        var client = new FakeClient();
+        var identity = new Identity("search", "alice", true, null, null, null, java.util.Optional.of(Set.of()));
+        var failure = assertThrows(ValidationException.class, () -> backend(client, "ensure").apply(state(identity)));
+        assertTrue(failure.getMessage().contains("roleMemberships"));
+        assertEquals(0, client.writes);
+    }
+
+    @Test
     void identityOnlyCreatesAccountAndNeverResetsItsManualPassword() throws Exception {
         var client = new FakeClient();
         var backend = backend(client, "ensure");

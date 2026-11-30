@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -110,6 +111,8 @@ class JdbcOwnershipTest {
         return proxy(Connection.class, (method, args) -> switch (method) {
             case "prepareStatement" -> query((String) args[0], catalog, writes, PreparedStatement.class);
             case "createStatement" -> query(null, catalog, writes, Statement.class);
+            case "getMetaData" -> proxy(DatabaseMetaData.class, (metadataMethod, ignored) ->
+                    "getDatabaseMajorVersion".equals(metadataMethod) ? 18 : null);
             default -> null;
         });
     }

@@ -21,6 +21,8 @@ The core provides the common phase events for every backend run through PACT.
 Core starts report `force=true` for an explicit reapply. The Kubernetes periodic
 source pass logs `trigger=periodic phase=source_reconcile`, result and elapsed
 time, including source failures that occur before core can run.
+Core logs `phase=skip result=deferred` when Kubernetes retains a backend's
+agreed scope because a previous declaration cannot safely be used in a write.
 Plugin synchronizers/adapters provide native action detail. SQL adapter events
 can identify database/role while their enclosing backend/core events identify
 the configured backend instance. Direct standalone client calls do not have a

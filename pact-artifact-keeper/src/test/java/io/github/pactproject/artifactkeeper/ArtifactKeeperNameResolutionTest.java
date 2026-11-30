@@ -4,6 +4,7 @@ import io.github.pactproject.api.Access;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.exception.BackendOperationException;
+import io.github.pactproject.api.exception.InvalidAccessException;
 import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.artifactkeeper.api.*;
@@ -103,8 +104,10 @@ class ArtifactKeeperNameResolutionTest {
                 new ArtifactKeeperApiRepository(TARGET, "repo-a")), List.of(orphan));
         var backend = backend(client);
         for (var target : List.of(Map.of("name", "missing"), Map.of("type", "repository", "id", OTHER))) {
-            var desired = state(access("svc-new", "service_account", target, "read"));
-            assertThrows(ValidationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
+            var invalid = access("svc-new", "service_account", target, "read");
+            var desired = state(invalid, access("alice", "user", Map.of("name", "repo-a"), "read"));
+            var failure = assertThrows(InvalidAccessException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
+            assertEquals(Set.of(invalid), failure.errors().keySet());
             assertThrows(ValidationException.class, () -> backend.apply(desired));
         }
         assertEquals(List.of(orphan), client.getPermissions());

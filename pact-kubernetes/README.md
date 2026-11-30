@@ -32,9 +32,10 @@ instances. The snapshot/filesystem provider remains one-shot.
 
 Periodic passes and resource events share one serial worker. The interval is a
 fixed delay after a periodic pass finishes; slow passes do not accumulate timer
-tasks. Invalid declarations, missing Secrets and failed catalog reads prevent
-application; failed passes retain successful snapshots and are retried at the
-next interval. Successful cleanup releases deleting resources' PACT finalizers.
+tasks. Each pass isolates invalid declarations and missing Secrets as described
+below. An incomplete DataAccess catalog prevents reconciliation. Failed or
+deferred transitions retain successful snapshots and are retried at the next
+interval. Successful cleanup releases deleting resources' PACT finalizers.
 Shutdown cancels the timer and drains queued work before closing clients.
 The pass uses the normal core prepare/apply/compensation contract and does not
 persist failed-compensation recovery scopes across process restarts.
@@ -94,8 +95,8 @@ alias is supplied by the specialized `registry` compiler.
 ### Identities
 
 `DataAccess.spec.identities` can declare PostgreSQL roles and Elasticsearch
-native users separately from grants. A referenced password is read from a Kubernetes Secret in the same
-namespace as the `DataAccess`:
+native users separately from grants. By default, `passwordSecretRef` reads the
+Secret in the same namespace as the `DataAccess`:
 
 ```yaml
 identities:
@@ -107,6 +108,15 @@ identities:
       key: password
 resources: []
 ```
+
+Set `passwordSecretRef.namespace` to reference a Secret in another namespace.
+On the target Secret, set `<group>/password-secret-from` to the comma-separated
+namespaces allowed to reference it. For example, with the default DataAccess API
+group, `com.example.ru/password-secret-from: "payments, reporting"` allows
+references from `payments` and `reporting`. The controller also needs named
+`get` access to that Secret in the target namespace. The annotation is checked
+on each read and applies to all keys in the Secret. Use a dedicated Secret if
+only certain keys should be shared.
 
 `ensure` defaults to `true`; explicitly set `false` to require an existing
 account. Elasticsearch creation also requires backend `principal-mode: ensure`.
@@ -141,6 +151,12 @@ identity declaration without deleting its account. Ranger and Artifact Keeper
 currently reject explicit identities with a checked not-implemented error;
 their existing principal ensure behavior from access declarations is separate.
 
+PostgreSQL identities can also set `roleMemberships` to reconcile direct
+cluster roles. Omit the field to leave memberships in place, or specify `[]`
+to revoke the identity's direct memberships within the configured scope. See
+the [PostgreSQL membership contract](../pact-postgresql/README.md#role-memberships)
+for allowlists, inheritance, and examples.
+
 ### Target lists
 
 A target field can be a scalar or a non-empty list of scalar values. When
@@ -166,17 +182,29 @@ resources:
 ## Controller behavior
 
 - Startup lists all `DataAccess` resources and rebuilds previous applied state
-  from `status.lastAppliedSpec`. It then validates and applies the complete
-  aggregate of current active specs, excluding deleting resources, before
-  starting the informer. Core reconciles backends from current or restored
-  state even when equal; unused configured backends remain untouched. Enabled
-  finalizers are installed before backend writes. Invalid startup input or a failed startup
-  reconciliation prevents startup without advancing successful status snapshots.
+  from `status.lastAppliedSpec`. It reconciles current active specs before
+  starting the informer. Enabled finalizers are installed before backend writes.
+  Core reconciles participating backends even when current and restored
+  declarations are equal.
+- A malformed declaration, an unavailable password Secret, or a reference error
+  attributed to an individual grant during backend preparation (such as a missing
+  Artifact Keeper repository) marks the declaring `DataAccess` as `Error`.
+  Reconciliation uses that object's last successful declaration when available
+  and applies the other valid declarations as an aggregate. If a backend needs
+  an unavailable Secret or reference from an agreed declaration, the controller
+  defers that backend and keeps its applied scope. Already applied siblings keep
+  their successful status. New or changed siblings that depend on that backend
+  report `Pending`. Independent backends can still reconcile.
+- A failed Kubernetes catalog read, invalid restored status, or an unattributed
+  startup backend failure prevents startup. A batch failure with several possible
+  owners is logged without assigning its details to each object.
 - Startup reconciliation repairs only scopes recoverable from current/restored
   declarations and backend configuration. Attempted scopes known only to the
   previous process are lost; interrupted compensation is not resumed.
 - Add and changed-generation update events are processed in FIFO order. Updates
-  that do not change `metadata.generation` are ignored. A deletion timestamp
+  that do not change `metadata.generation` normally do not trigger reconciliation.
+  Informer resync also retries pending declarations and checks password Secret
+  versions. A deletion timestamp
   takes priority over generation checks; status-only updates produced while
   cleanup is in progress do not enqueue repeated cleanup passes.
 - Each event computes the cluster-wide desired state from the last successful

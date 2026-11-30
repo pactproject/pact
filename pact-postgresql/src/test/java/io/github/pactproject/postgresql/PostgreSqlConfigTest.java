@@ -3,6 +3,8 @@ package io.github.pactproject.postgresql;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -52,6 +54,19 @@ class PostgreSqlConfigTest {
                 PostgreSqlReconciliationMode.GRANTOR,
                 config.reconciliationMode()
         );
+    }
+
+    @Test
+    void distinguishesAnOmittedMembershipAllowlistFromAnEmptyOneAndUsesExactNames() {
+        var settings = new java.util.HashMap<>(Map.of("jdbc-url", "jdbc:postgresql://localhost/postgres",
+                "username", "pact", "password", "secret"));
+        assertEquals(Optional.empty(), PostgreSqlConfig.from(settings).roleMembershipAllowlist());
+        settings.put("role-membership-allowlist", "");
+        assertEquals(Optional.of(Set.of()), PostgreSqlConfig.from(settings).roleMembershipAllowlist());
+        settings.put("role-membership-allowlist", "readers\nAnalytics, west\n");
+        assertEquals(Optional.of(Set.of("readers", "Analytics, west")), PostgreSqlConfig.from(settings).roleMembershipAllowlist());
+        settings.put("reconciliation-mode", "grantor");
+        assertThrows(IllegalArgumentException.class, () -> PostgreSqlConfig.from(settings));
     }
 
     @Test

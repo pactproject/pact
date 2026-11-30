@@ -96,7 +96,7 @@ continues after a rollback failure, and the original failure remains available.
 Core reapplies every participating backend on startup even when current and
 restored declarations are equal. After a successful startup pass, equal backend
 states are skipped even if the external system has drifted, unless compensation
-previously failed or a forced pass was requested. Kubernetes can opt into
+previously failed, the backend was deferred, or a forced pass was requested. Kubernetes can opt into
 periodic forced passes; the default remains disabled. Only backends present in previous or desired
 state or retained recovery scope participate; an unused configured
 instance does not receive empty state on startup. This is separate from plugin
@@ -110,10 +110,16 @@ Startup repair and its limits are covered by
 [PactCoreRecoveryTest#failedStartupIsRetriedEvenWhenCompensationSucceeded](pact-core/src/test/java/io/github/pactproject/core/PactCoreRecoveryTest.java).
 These use a new core over retained fake external state; they do not establish
 durable recovery of attempted scopes or hard-kill recovery of real services.
-Kubernetes startup aggregation and fail-closed validation are covered by
+Kubernetes startup aggregation, resource-specific errors and fail-closed batch failures are covered by
 [KubernetesStateProviderTest#startupAppliesCompleteCurrentStateInsteadOfMixingRestoredSnapshots](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java),
-[KubernetesStateProviderTest#startupValidationFailureDoesNotApplyAnyPartialDesiredState](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java), and
+[KubernetesStateProviderTest#startupAppliesValidResourceAlongsideInvalidSpec](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java),
+[KubernetesStateProviderTest#startupIsolatesMissingRepositoryAndRetainsItsLastSuccessfulAccess](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java), and
 [KubernetesStateProviderTest#startupApplyFailureKeepsLastSuccessfulStatusAndFinalizer](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java).
+[KubernetesPeriodicReconciliationTest#missingSecretAtStartupAndDuringPeriodicPassOnlyMarksItsOwner](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesPeriodicReconciliationTest.java)
+and [KubernetesStateProviderTest#missingPreviouslyAppliedSecretDoesNotFailAnUnrelatedBackendEvent](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java)
+cover Secret failure isolation. [PactCoreTest#deferredBackendKeepsItsAgreedStateAndRetriesEvenWhenRestoredStateIsEqual](pact-core/src/test/java/io/github/pactproject/core/PactCoreTest.java)
+covers deferred backend scope and retry. [KubernetesStateProviderTest#resolvesExplicitSecretNamespaceOnlyWhenTheSecretAllowsTheDataAccessNamespace](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/KubernetesStateProviderTest.java)
+covers cross-namespace choice, authorization, and snapshot restoration.
 
 Finalizer opt-out is covered by
 [KubernetesConfigTest#finalizersAreEnabledByDefaultAndCanBeDisabled](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/config/KubernetesConfigTest.java),
@@ -226,6 +232,17 @@ These checks do not prove all logging/status paths are secret-safe; extend them
 when introducing new paths.
 
 ## Complete JUnit suite inventory
+
+- [PostgreSqlDblinkLiveIntegrationTest#precomputedVerifierEnablesRemoteSelectAndRemovingMappingRevokesNewConnections](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlDblinkLiveIntegrationTest.java) uses the Kubernetes mock API and two real PostgreSQL 18 clusters. It checks SCRAM pass-through with a read-only Secret, remote table access and denial, removal in a fresh session, preservation of remote grants, and collision with a manual mapping.
+- [GrantCompilerTest#compilesForeignServerMappingAndUsageWithoutOrdinaryAclGrants](pact-postgresql/src/test/java/io/github/pactproject/postgresql/compile/GrantCompilerTest.java) checks mapping aggregation and ordinary ACL scope. [PostgreSqlBackendTest#lostForeignServerWriteResponseAndFailedCompensationRetryWithAttemptedScope](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlBackendTest.java) checks recovery after an uncertain write.
+
+PostgreSQL role membership coverage:
+
+- [RoleMembershipDiffTest](pact-postgresql/src/test/java/io/github/pactproject/postgresql/sync/RoleMembershipDiffTest.java) covers exact scope, duplicate grantors, equivalent options, cycle detection, and dependency-aware revocation.
+- [JdbcReferencesTest#rejectsMalformedRoleAndMembershipCatalogsBeforeWrites](pact-postgresql/src/test/java/io/github/pactproject/postgresql/client/JdbcReferencesTest.java) and [JdbcReferencesTest#verifiesMembershipRevocationAndQuotesAllIdentities](pact-postgresql/src/test/java/io/github/pactproject/postgresql/client/JdbcReferencesTest.java) cover malformed catalogs, identifier quoting, and detection of ineffective native revocation.
+- [DataAccessCompilerTest#compilesRoleMembershipsWithPresenceAndPreservesThemWhenRemovingCredentials](pact-kubernetes/src/test/java/io/github/pactproject/kubernetes/compile/DataAccessCompilerTest.java) covers presence, defaults, invalid declarations and secret-free identity copies.
+- [PostgreSqlLiveIntegrationTest#roleMembershipsReconcileAcrossGrantorsWithOptionalAllowlistAndPreserveOmittedScope](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlLiveIntegrationTest.java) and [PostgreSqlLiveIntegrationTest#revokingDirectMembershipRemovesItsInheritedPathButKeepsOtherPaths](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlLiveIntegrationTest.java) check native catalog rows, `INHERIT` and `SET`, retained scope, and alternate paths through Kubernetes compilation and core.
+- [PostgreSqlLiveIntegrationTest#roleMembershipPreparationRejectsMissingRolesCyclesAndOutOfScopeDependenciesBeforeWrites](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlLiveIntegrationTest.java) and [PostgreSqlLiveIntegrationTest#restoresPreviouslyDeclaredMembershipsAfterAnotherBackendFails](pact-postgresql/src/test/java/io/github/pactproject/postgresql/PostgreSqlLiveIntegrationTest.java) cover fail-closed preflight, native writes, retained first assignments and compensating to previous explicit state.
 
 PostgreSQL ownership suites:
 

@@ -16,6 +16,7 @@ import java.util.HashSet;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class DataAccessCompilerTest
@@ -650,6 +651,54 @@ class DataAccessCompilerTest
                 new Identity("search", "app", true, "credentials/password", null, null),
                 new Identity("analytics", "existing", false, null, null, null)
         ), state.identities());
+    }
+
+    @Test
+    void compilesRoleMembershipsWithPresenceAndPreservesThemWhenRemovingCredentials() {
+        Map<String, Object> identity = new java.util.HashMap<>(Map.of("backend", "analytics-db", "name", "app",
+                "passwordSecretRef", Map.of("name", "credentials", "key", "password")));
+        var spec = Map.of("resources", List.of(), "identities", List.of(identity));
+        var absent = compiler.compile(List.of(spec)).identities().iterator().next();
+        assertTrue(absent.roleMemberships().isEmpty());
+        identity.put("roleMemberships", List.of());
+        var empty = compiler.compile(List.of(spec)).identities().iterator().next();
+        assertEquals(Set.of(), empty.roleMemberships().orElseThrow());
+        assertFalse(absent.equals(empty));
+        identity.put("roleMemberships", List.of(Map.of("role", "analysts"),
+                Map.of("role", "auditors", "inherit", false, "set", true)));
+        var explicit = compiler.compile(List.of(spec)).identities().iterator().next();
+        assertEquals(Set.of(new io.github.pactproject.api.RoleMembership("analysts", true, false),
+                new io.github.pactproject.api.RoleMembership("auditors", false, true)), explicit.roleMemberships().orElseThrow());
+        assertEquals(explicit.roleMemberships(), explicit.withPassword("default/credentials/password", "7",
+                new io.github.pactproject.api.SecretValue("fake-password")).withoutPassword().roleMemberships());
+
+        for (var unsupported : List.of(List.of(Map.of("role", "analysts", "admin", true)),
+                List.of(Map.of("role", "analysts", "set", "true")),
+                List.of(Map.of("role", "analysts"), Map.of("role", "analysts", "set", true)),
+                "analysts")) {
+            identity.put("roleMemberships", unsupported);
+            assertThrows(IllegalArgumentException.class, () -> compiler.compile(List.of(spec)));
+        }
+        identity.put("roleMemberships", null);
+        assertThrows(IllegalArgumentException.class, () -> compiler.compile(List.of(spec)));
+    }
+
+    @Test
+    void validatesTheOptionalPasswordSecretNamespaceAndReferencePath() {
+        var spec = Map.of("resources", List.of(), "identities", List.of(Map.of(
+                "backend", "analytics", "name", "app", "passwordSecretRef",
+                Map.of("name", "credentials", "key", "password", "namespace", "secrets"))));
+        assertEquals("secrets/credentials/password", compiler.compile(List.of(spec))
+                .identities().iterator().next().passwordSource());
+        for (var reference : List.of(
+                Map.of("namespace", "../secrets", "name", "credentials", "key", "password"),
+                Map.of("namespace", "", "name", "credentials", "key", "password"),
+                Map.of("name", "../credentials", "key", "password"),
+                Map.of("name", "credentials", "key", "secret/password"))) {
+            var invalidSpec = Map.of("resources", List.of(), "identities", List.of(Map.of(
+                    "backend", "analytics", "name", "app", "passwordSecretRef", reference)));
+            assertThrows(IllegalArgumentException.class, () -> compiler.compile(List.of(invalidSpec)));
+        }
     }
 
     @Test

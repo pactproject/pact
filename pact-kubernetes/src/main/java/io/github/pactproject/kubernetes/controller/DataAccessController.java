@@ -4,6 +4,7 @@ import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.Secret;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientException;
 import io.fabric8.kubernetes.client.dsl.base.PatchContext;
 import io.fabric8.kubernetes.client.dsl.base.PatchType;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
@@ -15,6 +16,7 @@ import io.github.pactproject.api.ManagedStateProvider;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.SecretValue;
 import io.github.pactproject.api.StateReconciler;
+import io.github.pactproject.api.exception.InvalidAccessException;
 import io.github.pactproject.api.exception.StateProviderException;
 import io.github.pactproject.api.exception.StateReconciliationException;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
@@ -24,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -128,11 +131,7 @@ public final class DataAccessController
         this.reconciler = reconciler;
 
         try {
-            List<GenericKubernetesResource> resources =
-                    client.genericKubernetesResources(resourceContext)
-                            .inAnyNamespace()
-                            .list()
-                            .getItems();
+            List<GenericKubernetesResource> resources = listResources();
             if (!config.finalizersEnabled()) {
                 // Opting out must also unblock existing deletions when backend
                 // cleanup or startup validation cannot succeed.
@@ -142,7 +141,7 @@ public final class DataAccessController
             }
             restoreAppliedResources(resources);
             reconciler.restoreAppliedState(aggregateAppliedState());
-            reconcileInitialState(resources);
+            reconcileSource(resources, false);
 
             informer = client.genericKubernetesResources(resourceContext)
                     .inAnyNamespace()
@@ -224,94 +223,109 @@ public final class DataAccessController
     private void reconcilePeriodic()
     {
         long startedNanos = System.nanoTime();
-        List<GenericKubernetesResource> resources = List.of();
         log.info("trigger=periodic phase=source_reconcile result=started");
         try {
-            var listed = client.genericKubernetesResources(resourceContext).inAnyNamespace().list();
-            if (listed == null || listed.getItems() == null
-                    || (listed.getMetadata() != null && !isBlank(listed.getMetadata().getContinue()))) {
-                throw new IllegalArgumentException("Incomplete DataAccess catalog; refusing periodic reconciliation");
-            }
-            resources = listed.getItems();
-            Map<ResourceKey, AppliedResource> desiredResources = new HashMap<>();
-            for (var resource : resources) {
-                if (isDeleting(resource)) continue;
-                var key = resourceKey(resource);
-                generation(resource);
-                var spec = requiredObject(resource.getAdditionalProperties().get("spec"), "spec");
-                if (desiredResources.put(key, new AppliedResource(spec, compiler.compile(List.of(spec)))) != null) {
-                    throw new IllegalArgumentException("Duplicate DataAccess in catalog: " + key);
-                }
-            }
-            desiredResources.keySet().removeIf(key -> ensureFinalizer(key) == FinalizerResult.DELETING);
-            desiredResources = resolveAllCredentials(desiredResources);
-            PactState desired = aggregate(desiredResources, false);
-            for (var resource : resources) {
-                patchStatus(resourceKey(resource), status("Applying", null, generation(resource), null, false), resource);
-            }
-            // Even empty source must reach core: a failed compensation may have
-            // retained cleanup scope while no successful declarations remain.
-            reconciler.reapply(desired);
-            appliedResources.clear();
-            appliedResources.putAll(withoutSecrets(desiredResources));
-            for (var resource : resources) {
-                var key = resourceKey(resource);
-                if (isDeleting(resource)) {
-                    removeFinalizer(key, resource.getMetadata().getUid());
-                } else if (desiredResources.containsKey(key)) {
-                    var applied = desiredResources.get(key);
-                    patchStatus(key, status("Ready", null, generation(resource), applied.spec(), true,
-                            secretVersions(applied.state())), resource);
-                }
-            }
-            log.info("trigger=periodic phase=source_reconcile result=completed duration_ms={} resources={} desired_accesses={} desired_identities={}",
-                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), resources.size(),
-                    desired.accesses().size(), desired.identities().size());
+            var resources = listResources();
+            reconcileSource(resources, true);
+            log.info("trigger=periodic phase=source_reconcile result=completed duration_ms={} resources={}",
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), resources.size());
         } catch (Exception failure) {
             log.error("trigger=periodic phase=source_reconcile result=failed duration_ms={}",
                     TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNanos), failure);
-            for (var resource : resources) {
-                try {
-                    patchStatus(resourceKey(resource), status("Error", failureDetails(failure),
-                            generation(resource), null, false), resource);
-                } catch (RuntimeException invalidResource) {
-                    log.warn("Cannot report periodic reconciliation failure on invalid DataAccess metadata", invalidResource);
-                }
-            }
         }
     }
 
-    private void reconcileInitialState(List<GenericKubernetesResource> resources)
+    private List<GenericKubernetesResource> listResources()
+    {
+        var listed = client.genericKubernetesResources(resourceContext).inAnyNamespace().list();
+        if (listed == null || listed.getItems() == null
+                || (listed.getMetadata() != null && !isBlank(listed.getMetadata().getContinue()))) {
+            throw new IllegalArgumentException("Incomplete DataAccess catalog; refusing reconciliation");
+        }
+        return listed.getItems();
+    }
+
+    private void reconcileSource(List<GenericKubernetesResource> resources, boolean force)
             throws StateReconciliationException
     {
-        Map<ResourceKey, AppliedResource> desiredResources = new HashMap<>();
-        for (GenericKubernetesResource resource : resources) {
-            if (isDeleting(resource)) {
-                continue;
-            }
-            ResourceKey key = resourceKey(resource);
+        Map<ResourceKey, GenericKubernetesResource> listed = new LinkedHashMap<>();
+        for (var resource : resources) {
             generation(resource);
-            Map<String, ?> spec = requiredObject(
-                    resource.getAdditionalProperties().get("spec"), "spec");
-            desiredResources.put(key, new AppliedResource(
-                    spec, compiler.compile(List.of(spec))));
+            if (listed.putIfAbsent(resourceKey(resource), resource) != null) {
+                throw new IllegalArgumentException("Duplicate DataAccess in catalog: " + resourceKey(resource));
+            }
         }
-        // Register cleanup before writing to backends. A resource that started
-        // deleting since the list must not contribute to desired state.
-        desiredResources.keySet().removeIf(
-                key -> ensureFinalizer(key) == FinalizerResult.DELETING);
-        desiredResources = resolveAllCredentials(desiredResources);
-        PactState desired = aggregate(desiredResources, false);
-        if (desiredResources.isEmpty() && appliedResources.isEmpty()) {
+        Map<ResourceKey, AppliedResource> candidates = new HashMap<>();
+        Map<ResourceKey, String> errors = new HashMap<>();
+        listed.forEach((key, resource) -> {
+            if (isDeleting(resource) || ensureFinalizer(key) == FinalizerResult.DELETING) {
+                return;
+            }
+            try {
+                candidates.put(key, compileResource(resource, key));
+            } catch (IllegalArgumentException failure) {
+                errors.put(key, failureDetails(failure));
+            }
+        });
+        if (!force && candidates.isEmpty() && errors.isEmpty() && appliedResources.isEmpty()) {
             return;
         }
-        log.info("Reconciling initial DataAccess state from {} active resource(s)",
-                desiredResources.size());
-        reconciler.apply(desired);
-        // Subsequent informer events must start from the complete current
-        // declaration, not mix one current resource with other old snapshots.
-        appliedResources.clear();
-        appliedResources.putAll(withoutSecrets(desiredResources));
+        Set<String> unavailableBackends = new HashSet<>();
+        while (true) {
+            var desired = new HashMap<>(candidates);
+            errors.keySet().forEach(key -> restoreResource(desired, key));
+            if (rejectIdentityConflicts(desired, candidates, errors)) {
+                continue;
+            }
+            var transition = prepareTransition(desired, unavailableBackends);
+            if (rejectIdentityConflicts(transition.resources(), candidates, errors)) {
+                continue;
+            }
+            try {
+                reconciler.reconcile(aggregate(transition.resources()), transition.deferredBackends(), force);
+            } catch (StateReconciliationException failure) {
+                if (isolateInvalidAccesses(failure, candidates, errors, unavailableBackends, transition)) {
+                    continue;
+                }
+                reportBatchFailure(listed, candidates, errors, failure);
+                throw failure;
+            }
+            rememberApplied(transition.resources());
+            listed.forEach((key, resource) -> {
+                String error = errors.get(key);
+                if (error != null) {
+                    patchStatus(key, status("Error", error, generation(resource), null, false), resource);
+                } else if (transition.blocked().contains(key)) {
+                    patchPending(key, resource);
+                } else if (isDeleting(resource) && !appliedResources.containsKey(key)) {
+                    removeFinalizer(key, resource.getMetadata().getUid());
+                } else if (candidates.containsKey(key)) {
+                    patchReady(key, resource, candidates.get(key));
+                }
+            });
+            log.debug("DataAccess source reconciled: accepted={} errors={} deferred_backends={}",
+                    candidates.size() - candidates.keySet().stream().filter(transition.blocked()::contains).count(),
+                    errors.size(), transition.deferredBackends());
+            return;
+        }
+    }
+
+    private void reportBatchFailure(Map<ResourceKey, GenericKubernetesResource> listed,
+            Map<ResourceKey, AppliedResource> candidates, Map<ResourceKey, String> errors,
+            StateReconciliationException failure)
+    {
+        var changed = listed.entrySet().stream().filter(entry -> {
+            var previous = appliedResources.get(entry.getKey());
+            var candidate = candidates.get(entry.getKey());
+            return isDeleting(entry.getValue()) ? previous != null : candidate != null && !candidate.equals(previous);
+        }).map(Map.Entry::getKey).toList();
+        if (changed.size() == 1) {
+            errors.putIfAbsent(changed.getFirst(), failureDetails(failure));
+        }
+        errors.forEach((key, error) -> {
+            var resource = listed.get(key);
+            patchStatus(key, status("Error", error, generation(resource), null, false), resource);
+        });
     }
 
     private PactState compileResources(
@@ -320,18 +334,182 @@ public final class DataAccessController
         Map<ResourceKey, AppliedResource> compiledResources =
                 new HashMap<>();
         for (GenericKubernetesResource resource : resources) {
-            Map<String, ?> spec = requiredObject(
-                    resource.getAdditionalProperties().get("spec"),
-                    "spec"
-            );
             ResourceKey key = resourceKey(resource);
-            PactState compiled = resolveCredentials(
-                    compiler.compile(List.of(spec)),
-                    key.namespace()
-            );
-            compiledResources.put(key, new AppliedResource(spec, compiled));
+            compiledResources.put(key, compileResource(resource, key));
         }
         return aggregate(compiledResources);
+    }
+
+    private AppliedResource compileResource(GenericKubernetesResource resource, ResourceKey key)
+    {
+        var spec = requiredObject(resource.getAdditionalProperties().get("spec"), "spec");
+        return new AppliedResource(spec, resolveCredentials(compiler.compile(List.of(spec)), key.namespace()));
+    }
+
+    private void restoreResource(Map<ResourceKey, AppliedResource> resources, ResourceKey key)
+    {
+        var applied = appliedResources.get(key);
+        if (applied == null) {
+            resources.remove(key);
+        } else {
+            resources.put(key, applied);
+        }
+    }
+
+    private boolean rejectIdentityConflicts(Map<ResourceKey, AppliedResource> resources,
+            Map<ResourceKey, AppliedResource> candidates, Map<ResourceKey, String> errors)
+    {
+        Map<IdentityKey, Set<ResourceKey>> declarations = new HashMap<>();
+        Map<IdentityKey, ResourceKey> previousOwners = new HashMap<>();
+        resources.forEach((key, resource) -> resource.state().identities().forEach(identity ->
+                declarations.computeIfAbsent(IdentityKey.of(identity), ignored -> new HashSet<>()).add(key)));
+        appliedResources.forEach((key, resource) -> resource.state().identities().forEach(identity ->
+                previousOwners.put(IdentityKey.of(identity), key)));
+        int candidatesBefore = candidates.size();
+        declarations.forEach((identity, owners) -> {
+            if (owners.size() > 1) {
+                for (var owner : owners) {
+                    if (!owner.equals(previousOwners.get(identity))) {
+                        candidates.remove(owner);
+                        errors.putIfAbsent(owner, identity.conflictMessage());
+                    }
+                }
+            }
+        });
+        return candidates.size() != candidatesBefore;
+    }
+
+    private boolean isolateInvalidAccesses(StateReconciliationException failure,
+            Map<ResourceKey, AppliedResource> candidates, Map<ResourceKey, String> errors,
+            Set<String> unavailableBackends, Transition transition)
+    {
+        var invalid = invalidAccesses(failure);
+        if (invalid.isEmpty()) {
+            return false;
+        }
+        boolean isolated = false;
+        for (var entry : transition.resources().entrySet()) {
+            var key = entry.getKey();
+            var badAccesses = entry.getValue().state().accesses().stream()
+                    .filter(invalid::containsKey).toList();
+            if (badAccesses.isEmpty()) {
+                continue;
+            }
+            if (candidates.containsKey(key) && !transition.blocked().contains(key)) {
+                errors.put(key, accessErrors(badAccesses, invalid));
+                candidates.remove(key);
+                isolated = true;
+            } else {
+                // A missing reference in an agreed snapshot cannot be removed
+                // by an unrelated transition through an authoritative backend.
+                for (var access : badAccesses) {
+                    isolated |= unavailableBackends.add(access.resource().backendId());
+                }
+            }
+        }
+        return isolated;
+    }
+
+    private Map<Access, String> invalidAccesses(StateReconciliationException failure)
+    {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InvalidAccessException invalid) {
+                return invalid.errors();
+            }
+        }
+        return Map.of();
+    }
+
+    private String accessErrors(List<Access> accesses, Map<Access, String> errors)
+    {
+        return accesses.stream().map(errors::get).distinct().sorted()
+                .collect(java.util.stream.Collectors.joining(" | "));
+    }
+
+    private Transition prepareTransition(Map<ResourceKey, AppliedResource> desired, Set<String> unavailableBackends)
+    {
+        var resources = new HashMap<>(desired);
+        var deferred = new HashSet<>(unavailableBackends);
+        var blocked = new HashSet<ResourceKey>();
+        var checked = new HashSet<ResourceKey>();
+        // Restoring one resource can bring back an identity on another backend.
+        // Repeat until every retained snapshot can be used or its backend is deferred.
+        boolean changed;
+        do {
+            changed = false;
+            for (var entry : resources.entrySet()) {
+                var key = entry.getKey();
+                var resource = entry.getValue();
+                if (resource == appliedResources.get(key) && checked.add(key)) {
+                    entry.setValue(reuseAppliedCredentials(key, resource, deferred));
+                }
+            }
+            var keys = new HashSet<>(resources.keySet());
+            keys.addAll(appliedResources.keySet());
+            for (var key : keys) {
+                if ((usesBackend(resources.get(key), deferred) || usesBackend(appliedResources.get(key), deferred))
+                        && blocked.add(key)) {
+                    restoreResource(resources, key);
+                    checked.remove(key);
+                    changed = true;
+                }
+            }
+        } while (changed);
+        return new Transition(resources, deferred, blocked);
+    }
+
+    private boolean usesBackend(AppliedResource resource, Set<String> backendIds)
+    {
+        return resource != null && (resource.state().identities().stream().anyMatch(i -> backendIds.contains(i.backendId()))
+                || resource.state().accesses().stream().anyMatch(a -> backendIds.contains(a.resource().backendId())));
+    }
+
+    private AppliedResource reuseAppliedCredentials(ResourceKey key, AppliedResource resource, Set<String> deferred)
+    {
+        Set<Identity> identities = new HashSet<>();
+        Map<String, Secret> secrets = new HashMap<>();
+        for (var identity : resource.state().identities()) {
+            if (identity.passwordSource() != null && !deferred.contains(identity.backendId())) {
+                try {
+                    var fresh = resolveCredential(identity, key.namespace(), secrets);
+                    if (identity.equals(fresh)) {
+                        identities.add(fresh);
+                        continue;
+                    }
+                } catch (IllegalArgumentException unavailable) {
+                    log.debug("Cannot reuse applied credential for DataAccess {}/{}: {}",
+                            key.namespace(), key.name(), unavailable.getMessage());
+                }
+                deferred.add(identity.backendId());
+            }
+            identities.add(identity);
+        }
+        return new AppliedResource(resource.spec(), new PactState(resource.state().accesses(), identities));
+    }
+
+    private void rememberApplied(Map<ResourceKey, AppliedResource> resources)
+    {
+        appliedResources.clear();
+        appliedResources.putAll(withoutSecrets(resources));
+    }
+
+    private void patchReady(ResourceKey key, GenericKubernetesResource resource, AppliedResource applied)
+    {
+        patchStatus(key, status("Ready", null, generation(resource), applied.spec(), true,
+                secretVersions(applied.state())), resource);
+    }
+
+    private void patchPending(ResourceKey key, GenericKubernetesResource resource)
+    {
+        if (isDeleting(resource) || !isReady(resource)) {
+            patchStatus(key, status("Pending", null, generation(resource), null, false), resource);
+        }
+    }
+
+    private boolean isReady(GenericKubernetesResource resource)
+    {
+        var status = optionalObject(resource.getAdditionalProperties().get("status"), "status");
+        return "Ready".equals(status.get("phase")) && java.util.Objects.equals(observedGeneration(resource), generation(resource));
     }
 
     private void awaitInformerSync()
@@ -390,8 +568,8 @@ public final class DataAccessController
     {
         try {
             ResourceKey key = resourceKey(resource);
-            generation(resource);
-            observedGeneration(resource);
+            long generation = generation(resource);
+            Long observed = observedGeneration(resource);
             if (isDeleting(resource)) {
                 enqueue(new DataAccessEvent(EventType.DELETE, resource, key));
                 return;
@@ -399,6 +577,14 @@ public final class DataAccessController
             FinalizerResult finalizerResult = ensureFinalizer(key);
             if (finalizerResult == FinalizerResult.DELETING) {
                 enqueue(new DataAccessEvent(EventType.DELETE, resource, key));
+                return;
+            }
+            var status = optionalObject(resource.getAdditionalProperties().get("status"), "status");
+            if (finalizerResult == FinalizerResult.PRESENT && java.util.Objects.equals(observed, generation)
+                    && "Error".equals(status.get("phase"))) {
+                // Startup already evaluated this version as part of the full
+                // source. Replaying each rejected object alone could let one
+                // of two conflicting new identity owners win by watch order.
                 return;
             }
             enqueue(new DataAccessEvent(EventType.APPLY, resource, key));
@@ -435,7 +621,8 @@ public final class DataAccessController
             }
             if (generation == generation(oldResource)) {
                 if (isInformerResync(oldResource, resource)
-                        && hasPasswordSecretVersionChanged(resource, key)) {
+                        && ("Pending".equals(optionalObject(resource.getAdditionalProperties().get("status"), "status").get("phase"))
+                        || hasPasswordSecretVersionChanged(resource, key))) {
                     enqueue(new DataAccessEvent(EventType.APPLY, resource, key));
                 }
                 else {
@@ -582,17 +769,9 @@ public final class DataAccessController
     private void reconcileApply(DataAccessEvent event)
     {
         long generation = generation(event.resource());
-        Map<String, ?> spec;
-        PactState resourceState;
+        AppliedResource candidate;
         try {
-            spec = requiredObject(
-                    event.resource().getAdditionalProperties().get("spec"),
-                    "spec"
-            );
-            resourceState = resolveCredentials(
-                    compiler.compile(List.of(spec)),
-                    event.key().namespace()
-            );
+            candidate = compileResource(event.resource(), event.key());
         }
         catch (RuntimeException e) {
             log.warn(
@@ -603,45 +782,28 @@ public final class DataAccessController
             );
             patchStatus(
                     event.key(),
-                    status("Error", e.getMessage(), generation, null, false)
+                    status("Error", e.getMessage(), generation, null, false),
+                    event.resource()
             );
             return;
         }
 
         Map<ResourceKey, AppliedResource> next =
                 new HashMap<>(appliedResources);
-        next.put(
-                event.key(),
-                new AppliedResource(spec, resourceState)
-        );
+        next.put(event.key(), candidate);
         try {
-            PactState desired = aggregate(next);
-            patchStatus(
-                    event.key(),
-                    status("Applying", null, generation, null, false)
-            );
-            reconciler.apply(desired);
-            appliedResources.clear();
-            appliedResources.putAll(withoutSecrets(next));
-            patchStatus(
-                    event.key(),
-                    status(
-                            "Ready",
-                            null,
-                            generation,
-                            spec,
-                            true,
-                            secretVersions(resourceState)
-                    )
-            );
+            if (!applyEventTransition(event, next)) {
+                return;
+            }
+            patchReady(event.key(), event.resource(), candidate);
             log.info(
                     "Reconciled DataAccess {}/{} generation {} with {} access(es) "
                             + "and {} identity/identities",
                     event.key().namespace(),
                     event.key().name(),
                     generation,
-                    resourceState.accesses().size(),
-                    resourceState.identities().size()
+                    candidate.state().accesses().size(),
+                    candidate.state().identities().size()
             );
         }
         catch (IllegalArgumentException e) {
@@ -653,7 +815,8 @@ public final class DataAccessController
                             generation,
                             null,
                             false
-                    )
+                    ),
+                    event.resource()
             );
         }
         catch (StateReconciliationException e) {
@@ -671,8 +834,51 @@ public final class DataAccessController
                             generation,
                             null,
                             false
-                    )
+                    ),
+                    event.resource()
             );
+        }
+    }
+
+    private boolean applyEventTransition(DataAccessEvent event, Map<ResourceKey, AppliedResource> next)
+            throws StateReconciliationException
+    {
+        // Check ownership against the agreed aggregate before any deferral.
+        aggregate(next);
+        Set<String> unavailableBackends = new HashSet<>();
+        while (true) {
+            var transition = prepareTransition(next, unavailableBackends);
+            if (transition.blocked().contains(event.key())) {
+                patchPending(event.key(), event.resource());
+                return false;
+            }
+            if (event.type() == EventType.APPLY && !isReady(event.resource())) {
+                patchStatus(event.key(), status("Applying", null, generation(event.resource()), null, false), event.resource());
+            }
+            try {
+                reconciler.reconcile(aggregate(transition.resources()), transition.deferredBackends(), false);
+                rememberApplied(transition.resources());
+                return true;
+            } catch (StateReconciliationException failure) {
+                var invalid = invalidAccesses(failure);
+                var candidate = next.get(event.key());
+                if (invalid.isEmpty()) {
+                    throw failure;
+                }
+                if (candidate != null) {
+                    var badAccesses = candidate.state().accesses().stream().filter(invalid::containsKey).toList();
+                    if (!badAccesses.isEmpty()) {
+                        throw new StateReconciliationException(accessErrors(badAccesses, invalid), null);
+                    }
+                }
+                boolean deferred = false;
+                for (var access : invalid.keySet()) {
+                    deferred |= unavailableBackends.add(access.resource().backendId());
+                }
+                if (!deferred) {
+                    throw failure;
+                }
+            }
         }
     }
 
@@ -730,9 +936,9 @@ public final class DataAccessController
         next.remove(event.key());
 
         try {
-            reconciler.apply(aggregate(next));
-            appliedResources.clear();
-            appliedResources.putAll(next);
+            if (!applyEventTransition(event, next)) {
+                return;
+            }
         }
         catch (StateReconciliationException e) {
             log.error(
@@ -784,44 +990,30 @@ public final class DataAccessController
 
     private PactState aggregateAppliedState()
     {
-        return aggregate(appliedResources, false);
+        return aggregate(appliedResources);
     }
 
     private PactState aggregate(
             Map<ResourceKey, AppliedResource> resources)
     {
-        return aggregate(resources, true);
-    }
-
-    private PactState aggregate(
-            Map<ResourceKey, AppliedResource> resources,
-            boolean resolveSecrets)
-    {
         Set<Access> accesses = new HashSet<>();
         Set<Identity> identities = new HashSet<>();
-        Map<String, ResourceKey> identityOwners = new HashMap<>();
+        Map<IdentityKey, ResourceKey> identityOwners = new HashMap<>();
 
         resources.forEach((key, applied) -> {
-            PactState state = resolveSecrets
-                    ? resolveCredentials(
-                    compiler.compile(List.of(applied.spec())),
-                    key.namespace())
-                    : applied.state();
+            PactState state = applied.state();
 
             accesses.addAll(state.accesses());
 
             for (Identity identity : state.identities()) {
-                String identityKey = identity.backendId()
-                        + "\u0000" + identity.principal();
+                var identityKey = IdentityKey.of(identity);
                 ResourceKey previousOwner = identityOwners.putIfAbsent(
                         identityKey,
                         key
                 );
                 if (previousOwner != null && !previousOwner.equals(key)) {
                     throw new IllegalArgumentException(
-                            "Identity '" + identity.principal()
-                                    + "' for backend '" + identity.backendId()
-                                    + "' must be declared by only one DataAccess"
+                            identityKey.conflictMessage()
                     );
                 }
                 identities.add(identity);
@@ -836,77 +1028,49 @@ public final class DataAccessController
         Set<Identity> identities = new HashSet<>();
         Map<String, Secret> secrets = new HashMap<>();
         for (Identity identity : state.identities()) {
-            if (identity.passwordSource() == null) {
-                identities.add(identity);
-                continue;
-            }
-            int separator = identity.passwordSource().indexOf('/');
-            if (separator < 1 || separator == identity.passwordSource().length() - 1) {
-                throw new IllegalArgumentException(
-                        "Invalid password Secret reference for identity '"
-                                + identity.principal() + "'"
-                );
-            }
-            String secretName =
-                    identity.passwordSource().substring(0, separator);
-            String secretKey =
-                    identity.passwordSource().substring(separator + 1);
-            Secret secret = secrets.computeIfAbsent(secretName, name -> client.secrets()
-                    .inNamespace(namespace)
-                    .withName(name)
-                    .get());
-            if (secret == null) {
-                throw new IllegalArgumentException(
-                        "Password Secret '" + secretName
-                                + "' does not exist in namespace '"
-                                + namespace + "'"
-                );
-            }
-            String encoded = secret.getData() == null
-                    ? null
-                    : secret.getData().get(secretKey);
-            if (encoded == null) {
-                throw new IllegalArgumentException(
-                        "Password Secret '" + secretName
-                                + "' has no key '" + secretKey + "'"
-                );
-            }
-            String version = secret.getMetadata() == null
-                    ? null
-                    : secret.getMetadata().getResourceVersion();
-            if (isBlank(version)) {
-                throw new IllegalArgumentException(
-                        "Password Secret '" + secretName
-                                + "' has no resourceVersion"
-                );
-            }
-            identities.add(identity.withPassword(
-                    qualifiedSecretSource(namespace, identity.passwordSource()),
-                    version,
-                    new SecretValue(decodeSecret(encoded, secretName, secretKey))
-            ));
+            identities.add(identity.passwordSource() == null ? identity : resolveCredential(identity, namespace, secrets));
         }
         return new PactState(state.accesses(), identities);
     }
 
-    private Map<ResourceKey, AppliedResource> resolveAllCredentials(
-            Map<ResourceKey, AppliedResource> resources)
+    private Identity resolveCredential(Identity identity, String namespace, Map<String, Secret> secrets)
     {
-        Map<ResourceKey, AppliedResource> result = new HashMap<>();
-
-        resources.forEach((key, resource) ->
-                result.put(
-                        key,
-                        new AppliedResource(
-                                resource.spec(),
-                                resolveCredentials(
-                                        compiler.compile(List.of(resource.spec())),
-                                        key.namespace())
-                        )
-                )
-        );
-
-        return result;
+        String source = qualifiedSecretSource(namespace, identity.passwordSource());
+        String[] parts = source.split("/", -1);
+        String secretNamespace = parts[0];
+        String secretName = parts[1];
+        String secretKey = parts[2];
+        Secret secret;
+        try {
+            secret = secrets.computeIfAbsent(secretNamespace + "/" + secretName, ignored -> client.secrets()
+                    .inNamespace(secretNamespace).withName(secretName).get());
+        } catch (KubernetesClientException failure) {
+            throw new IllegalArgumentException("Cannot read password Secret '" + secretName
+                    + "' in namespace '" + secretNamespace + "' (status " + failure.getCode() + ")");
+        }
+        if (secret == null) {
+            throw new IllegalArgumentException("Password Secret '" + secretName
+                    + "' does not exist in namespace '" + secretNamespace + "'");
+        }
+        var metadata = secret.getMetadata();
+        if (!namespace.equals(secretNamespace)) {
+            String annotation = config.group() + "/password-secret-from";
+            var annotations = metadata == null ? null : metadata.getAnnotations();
+            var allowed = annotations == null ? null : annotations.get(annotation);
+            if (allowed == null || Arrays.stream(allowed.split(",")).map(String::strip).noneMatch(namespace::equals)) {
+                throw new IllegalArgumentException("Password Secret '" + secretName + "' in namespace '"
+                        + secretNamespace + "' does not allow DataAccess references from namespace '" + namespace + "'");
+            }
+        }
+        String encoded = secret.getData() == null ? null : secret.getData().get(secretKey);
+        if (encoded == null) {
+            throw new IllegalArgumentException("Password Secret '" + secretName + "' has no key '" + secretKey + "'");
+        }
+        String version = metadata == null ? null : metadata.getResourceVersion();
+        if (isBlank(version)) {
+            throw new IllegalArgumentException("Password Secret '" + secretName + "' has no resourceVersion");
+        }
+        return identity.withPassword(source, version, new SecretValue(decodeSecret(encoded, secretName, secretKey)));
     }
 
     private String decodeSecret(
@@ -1006,7 +1170,11 @@ public final class DataAccessController
 
     private String qualifiedSecretSource(String namespace, String source)
     {
-        return source == null ? null : namespace + "/" + source;
+        if (source == null) {
+            return null;
+        }
+        int first = source.indexOf('/');
+        return first == source.lastIndexOf('/') ? namespace + "/" + source : source;
     }
 
     private String statusString(Map<?, ?> values, String field)
@@ -1459,6 +1627,22 @@ public final class DataAccessController
             Map<String, ?> spec,
             PactState state)
     {
+    }
+
+    private record Transition(Map<ResourceKey, AppliedResource> resources,
+                              Set<String> deferredBackends, Set<ResourceKey> blocked)
+    {
+    }
+
+    private record IdentityKey(String backend, String principal)
+    {
+        static IdentityKey of(Identity identity) {
+            return new IdentityKey(identity.backendId(), identity.principal());
+        }
+
+        String conflictMessage() {
+            return "Identity '" + principal + "' for backend '" + backend + "' must be declared by only one DataAccess";
+        }
     }
 
     private record IdentityVersionKey(

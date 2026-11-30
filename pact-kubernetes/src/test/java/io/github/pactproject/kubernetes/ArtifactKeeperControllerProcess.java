@@ -57,16 +57,19 @@ public final class ArtifactKeeperControllerProcess {
         }
 
         @Override public void apply(PactState state) throws StateReconciliationException {
-            try {
-                core.apply(state);
-                reconciled.countDown();
-            }
-            catch (CoreException e) { throw new StateReconciliationException("Cannot apply core state", e); }
+            reconcile(state, java.util.Set.of(), false);
         }
 
         @Override public void reapply(PactState state) throws StateReconciliationException {
-            try { core.reapply(state); }
-            catch (CoreException e) { throw new StateReconciliationException("Cannot reapply core state", e); }
+            reconcile(state, java.util.Set.of(), true);
+        }
+
+        @Override public void reconcile(PactState state, java.util.Set<String> deferred, boolean force)
+                throws StateReconciliationException {
+            try {
+                core.reconcile(state, deferred, force);
+                if (!force) reconciled.countDown();
+            } catch (CoreException e) { throw new StateReconciliationException("Cannot reconcile core state", e); }
         }
     }
 }

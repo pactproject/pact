@@ -103,7 +103,7 @@ provide them through the deployment's secret/configuration mechanism.
 | `pact-kubernetes` | Watches `DataAccess` custom resources and reconciles their combined state |
 | `pact-ranger` | Compiles access into managed policies for a configured Apache Ranger service |
 | `pact-artifact-keeper` | Reconciles Artifact Keeper permissions for all target types ([scope and compatibility](pact-artifact-keeper/README.md)) |
-| `pact-postgresql` | Reconciles PostgreSQL object privileges, explicit object ownership and declared role identities |
+| `pact-postgresql` | Reconciles PostgreSQL object privileges, explicit object ownership, declared role identities, direct role memberships, and passwordless user mappings and USAGE on dblink foreign servers |
 | `pact-elasticsearch` | Reconciles Elasticsearch 9 native users, index/cluster privileges and existing role assignments |
 | `pact-grafana` | Reconciles existing users' direct folder/dashboard ACLs in one Grafana organization, using exact names or UIDs ([scope and examples](pact-grafana/README.md)) |
 

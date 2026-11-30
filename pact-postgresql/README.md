@@ -383,8 +383,9 @@ Rules:
   for its own connection to PostgreSQL.
 - `Resource.backendId` selects the configured PostgreSQL connection.
 - PACT declarations do not express `WITH GRANT OPTION`; authoritative mode
-  removes it from managed grants. Role membership and row-level security remain
-  out of scope. Object ownership changes only through explicit `ownership`.
+  removes it from managed grants. Role membership is managed through explicit
+  `spec.identities[].roleMemberships`. Row-level security remains outside scope.
+  Object ownership changes only through explicit `ownership`.
   `defaultPrivileges` manages
   creator/schema-scoped native default ACLs as described above.
 - Privilege names are case-insensitive; unknown privilege or target names
@@ -432,10 +433,9 @@ requires a revoke to run as the grantor recorded on that ACL, so PACT temporaril
 grant-option dependencies are then restored only when present in the desired
 state. Object-owner privileges are not revoked.
 
-Authoritative mode does not manage role membership,
-row-level security, or database/schema/object
-creation. Those paths can still confer access independently of the direct ACLs
-PACT reconciles. PACT also reconciles only databases named by the previous or
+Role membership has a separate cluster-wide scope enabled by `roleMemberships`.
+Memberships, row-level security, and object ownership can confer access
+independently of direct ACLs. PACT reconciles only databases named by the previous or
 desired state; ensure every database to be managed is represented in that
 state. Object owners change only when explicitly declared through `ownership`.
 Use a complete desired state and pilot the mode before enabling it on a
@@ -720,6 +720,78 @@ restored and targets are never created implicitly.
 
 ## Identity reconciliation
 
+### SCRAM pass-through with dblink
+
+On PostgreSQL 18 or later, a developer can install `dblink` in the local
+database and create a foreign server using `dblink_fdw` with
+`use_scram_passthrough 'true'`. Configure SCRAM authentication on both the
+incoming application connection and the outgoing connection. PACT manages
+the explicit role mapping and its direct server USAGE grant inside the
+local database. Remote database, schema and table ACLs use ordinary grants.
+
+```yaml
+spec:
+  identities:
+    - name: dad-law-ui
+      backends: [db-a, db-b]
+      passwordSecretRef: {name: dad-law-ui-credentials, key: verifier}
+  resources:
+    - db-a:
+        database: db_a
+        foreignServer: db_b_server
+      access:
+        - users: [dad-law-ui]
+          userMapping: {remoteUser: dad-law-ui}
+          permissions: {foreignServer: [USAGE]}
+    - db-b:
+        database: db_b
+        schema: app_data
+        table: documents
+      access:
+        - users: [dad-law-ui]
+          permissions: {database: [CONNECT], schema: [USAGE], table: [SELECT]}
+```
+
+The local role needs ordinary login and database access. A mapping-only rule
+controls the named local role on the named server without bringing local table
+and schema ACLs into scope. Removing the last rule for the pair drops the
+mapping and revokes direct server USAGE. Existing dblink sessions can remain
+open. Verify revocation with a new session.
+
+Use the PostgreSQL backend's `authoritative` mode and a single writer for each
+database/server/role combination. The plugin resolves the local server and
+role during preparation (a declared identity may be created during apply).
+The remote login name is passed to the foreign server. Verify its login and
+remote permissions through an application connection. Each database commits
+its mappings and server grants together. Ordinary object ACLs are applied in
+a separate transaction. If a later operation fails, core invokes compensation
+for the started backends. The server definition belongs to the developer.
+
+An existing mapping requires ownership evidence in the previous declaration
+or a retained recovery scope. When introducing this rule for a manually
+configured mapping, arrange a handover with its owner before removing the
+old mapping and applying the declaration. Kubernetes recovers successful
+declarations from status. A fresh filesystem process has no such history.
+In filesystem input, use `resource.target.database` and
+`resource.target.foreignServer`, with `attributes.userMapping` and
+`attributes.permissions` shaped like the Kubernetes access fields above.
+
+The transaction rechecks the local server and role OIDs before writes. Between
+transactions, including across restart, the declarative names and options
+identify the mapping.
+Stop reconciliation before replacing managed servers or roles under reused
+names. A mapping with unexpected options requires operator review.
+PACT reconciles direct USAGE for named roles. Ownership, inherited privileges,
+and grants to PUBLIC can provide other paths. A revoke that would invalidate
+a dependent grant fails inside the database transaction.
+
+For pass-through, the credential issuer puts a precomputed PostgreSQL SCRAM
+verifier in the referenced key. The existing PostgreSQL identity path passes
+that value to both clusters. The application authenticates with the original
+password. For rotation, supply a freshly generated verifier in the same key.
+Using an ordinary password in this key would let each cluster choose its own
+salt. The controller needs only read access to the named Secret.
+
 Identity declarations live at `DataAccess.spec.identities`, independently of
 the `resources` grants list. They are backend-neutral in PACT's state model;
 this PostgreSQL plugin reconciles only identities whose backend id matches its
@@ -734,6 +806,71 @@ Role creation and password changes are not compensatable: if a later grant
 operation fails, the password remains changed. The failed DataAccess is marked
 in error and a later reconciliation retries the declarative state. Removing an
 identity does not drop the role.
+
+### Role memberships
+
+Declare cluster-wide membership on the member's `DataAccess.spec.identities`
+entry. The target may be an existing `LOGIN` or `NOLOGIN` role.
+
+```yaml
+spec:
+  identities:
+    - backend: analytics-db
+      name: app
+      ensure: false
+      roleMemberships:
+        - role: analysts
+          inherit: true
+          set: false
+  resources: []
+```
+
+`inherit` defaults to `true` and lets the member use the role's privileges
+automatically. `set` defaults to `false` and controls `SET ROLE`. PACT enforces
+`ADMIN FALSE` for listed roles, so the membership itself gives no authority to
+delegate the role. `ensure: true` can create the member before issuing grants.
+Target roles must exist when preparation starts. `pg_database_owner` has
+implicit membership only. These declarations use the Kubernetes provider.
+
+The presence of `roleMemberships` opts the identity into authoritative
+reconciliation of its direct memberships within the configured membership scope.
+
+| Declaration | Behavior |
+| --- | --- |
+| Field omitted | Leave the identity's memberships as they are, including when the field is removed from a previously applied identity. |
+| `roleMemberships: []` | Revoke all direct memberships of this identity within the membership scope. |
+| Non-empty `roleMemberships` | Reconcile the identity's direct memberships in scope to exactly the listed memberships. |
+
+An omitted identity or deleted `DataAccess` leaves its memberships in place.
+Membership management requires PostgreSQL 16 or later and the backend's
+`authoritative` mode with a superuser connection. `role-membership-allowlist`
+is an optional backend config string with one exact name per line.
+
+```yaml
+role-membership-allowlist: |-
+  analysts
+  auditors
+```
+
+When the setting is omitted,
+all direct memberships of each opted-in identity are in scope, including
+manual grants and grants by other grantors. A configured allowlist limits both
+grants and revokes. An empty allowlist string selects no roles. Role accounts
+and object ACLs are managed independently.
+
+If `app` is a member of `analysts` and `analysts` inherits `auditors`, revoking
+the `app` to `analysts` membership removes that path to `auditors`. The
+`analysts` to `auditors` relationship still serves other members of `analysts`.
+A direct `auditors` membership of `app` follows `app`'s list and the allowlist.
+
+Preparation checks role references and the resulting membership graph without
+writes. If a revoked `ADMIN` grant has dependent grants outside the planned
+revocations, validation fails. Revokes also use `RESTRICT` at execution. The cluster
+membership and identity writes share a JDBC transaction; database ACL changes
+run separately. Compensation reapplies previous explicit memberships for the
+identities whose membership writes were attempted. A first change can survive
+compensation when no prior membership list was declared. Use one writer for
+overlapping membership scopes on the same PostgreSQL cluster.
 
 ## Testing
 

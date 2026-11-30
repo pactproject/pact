@@ -1,0 +1,19 @@
+services:
+  db-a: &postgres
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_PASSWORD: pact-disposable-dblink
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    tmpfs:
+      - /var/lib/postgresql
+    ports:
+      - "127.0.0.1:${PACT_IT_DBLINK_LOCAL_PORT:-35431}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+  db-b:
+    <<: *postgres
+    ports:
+      - "127.0.0.1:${PACT_IT_DBLINK_REMOTE_PORT:-35432}:5432"

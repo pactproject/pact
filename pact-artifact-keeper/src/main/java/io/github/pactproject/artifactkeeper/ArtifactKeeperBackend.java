@@ -1,10 +1,12 @@
 package io.github.pactproject.artifactkeeper;
 
+import io.github.pactproject.api.Access;
 import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.BackendTransaction;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.exception.BackendException;
 import io.github.pactproject.api.exception.BackendOperationException;
+import io.github.pactproject.api.exception.InvalidAccessException;
 import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiUser;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperClient;
@@ -23,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
 import java.util.Objects;
+import java.util.Set;
 
 public final class ArtifactKeeperBackend
         implements Backend
@@ -111,7 +114,27 @@ public final class ArtifactKeeperBackend
         validateIdentities(desired.identities());
         List<ArtifactKeeperPermission> compiled = compileDesiredState(desired);
         ArtifactKeeperState actual = loadState();
-        resolveDesiredState(compiled, actual);
+        var resolver = new ArtifactKeeperReferenceResolver(actual, client);
+        try {
+            resolver.resolve(compiled);
+        } catch (IllegalArgumentException e) {
+            var errors = new HashMap<Access, String>();
+            // Attribute individual bad references using the same catalog. A
+            // conflict that only exists in the aggregate has no single owner.
+            for (Access access : desired.accesses()) {
+                try {
+                    resolver.resolve(ArtifactKeeperCompiler.compile(new PactState(Set.of(access), Set.of())));
+                } catch (IllegalArgumentException invalidAccess) {
+                    errors.put(access, invalidAccess.getMessage());
+                } catch (ArtifactKeeperClientException readFailure) {
+                    throw new BackendOperationException("Failed to resolve Artifact Keeper references", readFailure);
+                }
+            }
+            var failure = new ValidationException(e.getMessage(), e);
+            throw errors.isEmpty() ? failure : new InvalidAccessException(errors, failure);
+        } catch (ArtifactKeeperClientException e) {
+            throw new BackendOperationException("Failed to resolve Artifact Keeper references", e);
+        }
         try {
             ArtifactKeeperResolver.resolve(actual);
         } catch (IllegalArgumentException e) {

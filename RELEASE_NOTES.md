@@ -14,6 +14,21 @@
 - Status snapshots use exact array replacement and resource-version checks.
   Periodic status writes are guarded by source UID/generation; queued events
   refresh current source to avoid replaying a spec older than a periodic pass.
+- The Kubernetes controller isolates invalid declarations and unavailable references
+  when it can identify the owning DataAccess. It retains the last successful
+  declaration, defers backends whose retained state cannot be prepared safely,
+  and continues applying declarations for independent backends.
+- Kubernetes password Secret references can include an explicit namespace.
+  The target Secret must authorize the DataAccess namespace through its
+  `<group>/password-secret-from` annotation. The controller reads the named Secret.
+- PostgreSQL identities can reconcile direct role memberships in authoritative
+  mode on PostgreSQL 16 or later. An optional backend allowlist limits the
+  roles in scope. Omit `roleMemberships` to leave memberships alone or use an
+  empty list to clear direct memberships within scope.
+- PostgreSQL `foreignServer` targets support passwordless `userMapping.remoteUser`
+  and direct `USAGE` grants on a developer-provisioned `dblink_fdw` server.
+  PostgreSQL 18 SCRAM pass-through uses a shared, precomputed verifier supplied
+  through the existing `passwordSecretRef`.
 - API adds `StateReconciler.reapply`; unsupported custom reconcilers fail
   explicitly. The application forwards it to `PactCore.reapply`, which bypasses
   equality while preserving backend ordering, scope and compensation.
@@ -28,6 +43,11 @@ unless configured; filesystem remains one-shot. In Helm values, set
 the controller. Repeated passes enforce each backend's existing authoritative
 scope, so declare all intended permissions and use one writer per overlapping
 scope. Unused configured backends still receive no empty state.
+
+See the PostgreSQL module's [role membership](pact-postgresql/README.md#role-memberships)
+and [dblink](pact-postgresql/README.md#scram-pass-through-with-dblink) examples.
+Both features opt in through explicit declarations and require authoritative
+mode. Plan a handover for any existing manually created user mappings.
 
 Same-name repository recreation can be repaired without changing DataAccess or
 restarting PACT, including identical overlapping declarations. Explicit old IDs,

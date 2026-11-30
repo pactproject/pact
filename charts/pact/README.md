@@ -138,7 +138,10 @@ For each grant, Helm creates a namespaced Role with only `get` on the listed
 Secret names and a RoleBinding to the chart's ServiceAccount. This is designed
 to be managed by ArgoCD alongside SealedSecrets. RBAC scopes access to the
 whole Secret object, not to a particular key; prefer one credential per
-Secret. Use the same namespace for the `DataAccess` and its referenced Secret.
+Secret. A `DataAccess` resolves `passwordSecretRef` in its own namespace by
+default. To use another namespace, set `passwordSecretRef.namespace`, grant
+named `get` in that namespace, and annotate the target Secret with
+`<group>/password-secret-from` listing the allowed DataAccess namespaces.
 
 If PACT must read Secrets outside the namespaces and names listed above, the
 broader cluster-wide option is:

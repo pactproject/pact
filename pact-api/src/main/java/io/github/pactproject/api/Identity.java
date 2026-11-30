@@ -1,6 +1,9 @@
 package io.github.pactproject.api;
 
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 
 public final class Identity {
     private final String backendId;
@@ -9,6 +12,7 @@ public final class Identity {
     private final String passwordSource;
     private final String passwordVersion;
     private final SecretValue password;
+    private final Optional<Set<RoleMembership>> roleMemberships;
 
     public Identity(
             String backendId,
@@ -17,6 +21,13 @@ public final class Identity {
             String passwordSource,
             String passwordVersion,
             SecretValue password
+    ) {
+        this(backendId, principal, ensure, passwordSource, passwordVersion, password, Optional.empty());
+    }
+
+    public Identity(
+            String backendId, String principal, boolean ensure, String passwordSource,
+            String passwordVersion, SecretValue password, Optional<Set<RoleMembership>> roleMemberships
     ) {
         if (backendId == null || backendId.isBlank()) {
             throw new IllegalArgumentException(
@@ -46,6 +57,15 @@ public final class Identity {
         this.passwordSource = passwordSource;
         this.passwordVersion = passwordVersion;
         this.password = password;
+        this.roleMemberships = roleMemberships.map(Set::copyOf);
+        this.roleMemberships.ifPresent(memberships -> {
+            var names = new HashSet<String>();
+            for (var membership : memberships) {
+                if (!names.add(membership.role())) {
+                    throw new IllegalArgumentException("Conflicting memberships in role '" + membership.role() + "'");
+                }
+            }
+        });
     }
 
     public String backendId() {
@@ -72,6 +92,11 @@ public final class Identity {
         return password;
     }
 
+    /** Empty optional leaves membership alone; a present empty set requests revocation. */
+    public Optional<Set<RoleMembership>> roleMemberships() {
+        return roleMemberships;
+    }
+
     public Identity withPassword(
             String source,
             String version,
@@ -88,7 +113,8 @@ public final class Identity {
                 ensure,
                 source,
                 version,
-                value
+                value,
+                roleMemberships
         );
     }
 
@@ -109,7 +135,8 @@ public final class Identity {
                 ensure,
                 source,
                 version,
-                null
+                null,
+                roleMemberships
         );
     }
 
@@ -122,7 +149,8 @@ public final class Identity {
                         ensure,
                         passwordSource,
                         passwordVersion,
-                        null
+                        null,
+                        roleMemberships
                 );
     }
 
@@ -135,7 +163,8 @@ public final class Identity {
                 && backendId.equals(identity.backendId)
                 && principal.equals(identity.principal)
                 && Objects.equals(passwordSource, identity.passwordSource)
-                && Objects.equals(passwordVersion, identity.passwordVersion);
+                && Objects.equals(passwordVersion, identity.passwordVersion)
+                && roleMemberships.equals(identity.roleMemberships);
     }
 
     @Override
@@ -145,7 +174,8 @@ public final class Identity {
                 principal,
                 ensure,
                 passwordSource,
-                passwordVersion
+                passwordVersion,
+                roleMemberships
         );
     }
 
@@ -157,6 +187,7 @@ public final class Identity {
                 + ", passwordSource=" + passwordSource
                 + ", passwordVersion=" + passwordVersion
                 + ", password=" + (password == null ? "null" : "[REDACTED]")
+                + ", roleMemberships=" + roleMemberships
                 + "]";
     }
 }

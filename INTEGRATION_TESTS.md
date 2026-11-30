@@ -1,5 +1,21 @@
 # PACT integration tests
 
+## PostgreSQL dblink pass-through
+
+This focused suite starts two disposable PostgreSQL 18 clusters with TCP SCRAM
+authentication. It uses the Fabric8 mock API for a DataAccess and a read-only
+credential Secret. The SQL permissions and dblink traffic run against real
+servers. Run from the repository root with JDK 21:
+
+```powershell
+docker compose -p pact-dblink-it -f integration/compose.dblink.yaml up -d --wait
+mvn -B -pl pact-postgresql -am test "-Dpact.dblink.integration=true" "-Dtest=PostgreSqlDblinkLiveIntegrationTest" "-Dsurefire.failIfNoSpecifiedTests=false"
+docker compose -p pact-dblink-it -f integration/compose.dblink.yaml down
+```
+
+Set `PACT_IT_DBLINK_LOCAL_PORT` and `PACT_IT_DBLINK_REMOTE_PORT` for both
+commands if the default loopback ports 35431 and 35432 are busy.
+
 ## Focused Grafana live tests
 
 Use the standalone disposable Grafana 13.3.0 Compose fixture. It uses a separate
@@ -59,6 +75,9 @@ resources:
   The cross-database recovery scenario creates two temporary databases and
   injects failure at the client boundary after a real JDBC commit, then checks
   restoration of the previous declaration and successful retry.
+  Role membership cases in `PostgreSqlLiveIntegrationTest` verify direct grants
+  across grantors, allowlist boundaries, actual inheritance and `SET` behavior,
+  read-only validation and compensation on PostgreSQL 16 or later.
   `PostgreSqlOwnershipLiveIntegrationTest` also verifies explicit owners through
   both provider formats, dependent sequences, native DDL/SECURITY DEFINER,
   final-owner default ACLs, cross-database compensation, retained first

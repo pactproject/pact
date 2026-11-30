@@ -72,31 +72,48 @@ class KubernetesPeriodicReconciliationTest {
             assertEquals(spec("alice", "read"), status("access").get("lastAppliedSpec"));
             recorder.failure = null;
             await(() -> phase("access").equals("Ready")
-                    && spec("bob", "write").equals(status("access").get("lastAppliedSpec")));
+                    && spec("bob", "write").equals(status("access").get("lastAppliedSpec"))
+                    && !recorder.forced.isEmpty());
             assertEquals(2L, get("access").getMetadata().getGeneration());
             assertEquals("bob", recorder.forced.getLast().accesses().iterator().next().principal());
         }
     }
 
     @Test
-    void invalidSiblingAndFailedListNeverApplyPartialOrEmptySource() throws Exception {
+    void invalidSiblingDoesNotBlockPeriodicReconciliationAndFailedListNeverAppliesEmptySource() throws Exception {
         create("access", spec("alice", "read"));
         var recorder = new Recorder();
         try (var provider = provider(150)) {
             provider.start(recorder);
             await(() -> !recorder.forced.isEmpty());
             create("invalid", Map.of("resources", "invalid"));
-            await(() -> phase("access").equals("Error"));
+            await(() -> phase("invalid").equals("Error"));
             int count = recorder.forced.size();
-            Thread.sleep(350);
-            assertEquals(count, recorder.forced.size(), "Invalid current source must not fall back to applied snapshots");
-            delete("invalid");
             await(() -> recorder.forced.size() > count);
+            assertEquals("Ready", phase("access"));
+            assertNull(status("access").get("lastError"));
             server.expect().get().withPath("/apis/com.example.ru/v1/dataaccesses")
                     .andReturn(403, "forbidden").once();
             // Failed catalog reads must not be confused with removal of every resource.
             Thread.sleep(400);
             assertTrue(recorder.forced.stream().allMatch(state -> state.accesses().size() == 1));
+        }
+    }
+
+    @Test
+    void missingSecretAtStartupAndDuringPeriodicPassOnlyMarksItsOwner() throws Exception {
+        create("access", spec("alice", "read"));
+        create("identity", Map.of("resources", List.of(), "identities", List.of(Map.of(
+                "backend", "db", "name", "alice", "passwordSecretRef", Map.of("name", "missing", "key", "password")))));
+        var recorder = new Recorder();
+        try (var provider = provider(100)) {
+            provider.start(recorder);
+            await(() -> phase("identity").equals("Error") && phase("access").equals("Ready"));
+            await(() -> recorder.forced.size() >= 2);
+            assertEquals("Ready", phase("access"));
+            assertNull(status("access").get("lastError"));
+            assertTrue(status("identity").get("lastError").toString().contains("Password Secret 'missing'"));
+            assertTrue(recorder.forced.stream().allMatch(state -> state.accesses().size() == 1 && state.identities().isEmpty()));
         }
     }
 
@@ -113,7 +130,7 @@ class KubernetesPeriodicReconciliationTest {
             assertNotNull(get("access").getMetadata().getDeletionTimestamp());
             assertTrue(get("access").getMetadata().getFinalizers().contains("com.example.ru/data-access"));
             recorder.failure = null;
-            await(() -> get("access") == null);
+            await(() -> get("access") == null && !recorder.forced.isEmpty());
             assertEquals(PactState.empty(), recorder.forced.getLast());
         }
     }
