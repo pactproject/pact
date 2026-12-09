@@ -3,9 +3,17 @@
 ## PostgreSQL dblink pass-through
 
 This focused suite starts two disposable PostgreSQL 18 clusters with TCP SCRAM
-authentication. It uses the Fabric8 mock API for a DataAccess and a read-only
-credential Secret. The SQL permissions and dblink traffic run against real
-servers. Run from the repository root with JDK 21:
+authentication. `PostgreSqlDblinkLiveIntegrationTest#precomputedVerifierEnablesPassThroughAndCleanupPreservesDeveloperMappings`
+uses the Fabric8 mock API for a DataAccess and a read-only credential Secret.
+It confirms `dblink` is untrusted and administrator-installed, PACT grants the
+developer `dblink_fdw` USAGE before server creation, PACT grants only direct
+server USAGE and ordinary local/remote ACLs, and a developer-created user
+mapping remains unchanged through reconciliation and cleanup. The test runs
+real SCRAM pass-through queries, checks a denied remote table, and verifies
+cleanup in a new connection. The parameterized `PostgreSqlDblinkLiveIntegrationTest#applicationOwnsServerAndMappingWithWrapperUsage` additionally runs with the app role as a database non-owner and owner. It proves the PACT wrapper grant enables that role to create and own its server and mapping, and that reconciliation leaves those objects intact while the app uses direct and dblink connections.
+
+SQL permissions and dblink traffic run against
+real servers. Run from the repository root with JDK 21:
 
 ```powershell
 docker compose -p pact-dblink-it -f integration/compose.dblink.yaml up -d --wait

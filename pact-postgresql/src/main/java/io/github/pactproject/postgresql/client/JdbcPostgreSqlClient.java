@@ -16,7 +16,7 @@ import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.RoutineSignature;
 import io.github.pactproject.postgresql.model.Privilege;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.postgresql.sync.GrantDiff;
 
@@ -379,33 +379,38 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
     }
 
     @Override
-    public void validateForeignServerAccess(Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-            Set<ForeignServerScope> transitionScope, Set<Identity> identities,
-            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress) throws PostgreSqlClientException {
-        if ((!mappings.isEmpty() || !usages.isEmpty() || !transitionScope.isEmpty())
+    public void validateForeignServerAccess(Set<ForeignServerScope> usages,
+            Set<ForeignServerScope> transitionScope, Set<ForeignDataWrapperScope> wrapperUsages,
+            Set<ForeignDataWrapperScope> wrapperScope, Set<Identity> identities,
+            ForeignServerWriteProgress progress) throws PostgreSqlClientException {
+        if ((!usages.isEmpty() || !transitionScope.isEmpty() || !wrapperUsages.isEmpty() || !wrapperScope.isEmpty())
                 && config.reconciliationMode() != PostgreSqlReconciliationMode.AUTHORITATIVE) {
-            throw new PostgreSqlClientException("PostgreSQL foreign-server mappings and USAGE require authoritative reconciliation mode");
+            throw new PostgreSqlClientException("PostgreSQL foreign-server and foreign-data-wrapper USAGE require authoritative reconciliation mode");
         }
         Set<String> ensuredRoles = identities.stream().filter(Identity::ensure).map(Identity::principal)
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         Set<String> databases = new java.util.TreeSet<>();
-        mappings.forEach(value -> databases.add(value.database()));
         usages.forEach(value -> databases.add(value.database()));
         transitionScope.forEach(value -> databases.add(value.database()));
+        wrapperUsages.forEach(value -> databases.add(value.database()));
+        wrapperScope.forEach(value -> databases.add(value.database()));
         for (String database : databases) {
-            boolean required = mappings.stream().anyMatch(value -> database.equals(value.database()))
-                    || usages.stream().anyMatch(value -> database.equals(value.database()));
+            boolean required = usages.stream().anyMatch(value -> database.equals(value.database()))
+                    || wrapperUsages.stream().anyMatch(value -> database.equals(value.database()));
             try (Connection connection = connectScopeDatabase(database, required)) {
                 if (connection == null) continue;
                 verifyAuthoritativeSuperuser(connection);
                 connection.setReadOnly(true);
-                Set<ForeignServerMapping> dbMappings = mappings.stream().filter(value -> database.equals(value.database()))
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
                 Set<ForeignServerScope> dbUsages = usages.stream().filter(value -> database.equals(value.database()))
                         .collect(java.util.stream.Collectors.toUnmodifiableSet());
                 Set<ForeignServerScope> dbScope = transitionScope.stream().filter(value -> database.equals(value.database()))
                         .collect(java.util.stream.Collectors.toUnmodifiableSet());
-                JdbcForeignServers.validate(connection, dbMappings, dbUsages, dbScope, ensuredRoles, knownOwnedMappings, progress);
+                Set<ForeignDataWrapperScope> dbWrapperUsages = wrapperUsages.stream()
+                        .filter(value -> database.equals(value.database())).collect(java.util.stream.Collectors.toUnmodifiableSet());
+                Set<ForeignDataWrapperScope> dbWrapperScope = wrapperScope.stream()
+                        .filter(value -> database.equals(value.database())).collect(java.util.stream.Collectors.toUnmodifiableSet());
+                JdbcForeignServers.validate(connection, dbUsages, dbScope, ensuredRoles, progress);
+                JdbcForeignDataWrappers.validate(connection, dbWrapperUsages, dbWrapperScope, ensuredRoles, progress);
             } catch (SQLException | RuntimeException e) {
                 throw new PostgreSqlClientException("Failed to validate PostgreSQL foreign-server access in database '"
                         + database + "'", e);
@@ -415,15 +420,17 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
 
     @Override
     public void synchronizeForeignServerAccess(Set<ForeignServerScope> transitionScope,
-            Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress)
+            Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
+            Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress)
             throws PostgreSqlClientException {
-        validateForeignServerAccess(mappings, usages, transitionScope, Set.of(), knownOwnedMappings, progress);
-        Set<String> databases = transitionScope.stream().map(ForeignServerScope::database)
+        validateForeignServerAccess(usages, transitionScope, wrapperUsages, wrapperScope, Set.of(), progress);
+        Set<String> databases = java.util.stream.Stream.concat(
+                        transitionScope.stream().map(ForeignServerScope::database),
+                        wrapperScope.stream().map(ForeignDataWrapperScope::database))
                 .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
         for (String database : databases) {
-            boolean required = mappings.stream().anyMatch(value -> database.equals(value.database()))
-                    || usages.stream().anyMatch(value -> database.equals(value.database()));
+            boolean required = usages.stream().anyMatch(value -> database.equals(value.database()))
+                    || wrapperUsages.stream().anyMatch(value -> database.equals(value.database()));
             try (Connection connection = connectScopeDatabase(database, required)) {
                 if (connection == null) continue;
                 verifyAuthoritativeSuperuser(connection);
@@ -432,11 +439,8 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                     try (Statement statement = connection.createStatement()) {
                         statement.execute("SET LOCAL search_path TO pg_catalog");
                     }
-                    var pendingMappings = JdbcForeignServers.synchronize(connection, database, transitionScope, mappings, usages,
-                            knownOwnedMappings, progress);
-                    pendingMappings.forEach(progress::mappingAttempted);
-                    transitionScope.stream().filter(scope -> database.equals(scope.database()))
-                            .forEach(progress::scopeAttempted);
+                    JdbcForeignServers.synchronize(connection, database, transitionScope, usages, progress);
+                    JdbcForeignDataWrappers.synchronize(connection, database, wrapperScope, wrapperUsages, progress);
                     connection.commit();
                 } catch (SQLException | RuntimeException e) {
                     rollback(connection, e);

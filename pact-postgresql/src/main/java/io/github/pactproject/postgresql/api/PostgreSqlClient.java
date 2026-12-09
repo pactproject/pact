@@ -5,7 +5,7 @@ import io.github.pactproject.postgresql.model.Ownership;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.api.Identity;
 
@@ -28,21 +28,22 @@ public interface PostgreSqlClient {
         }
     }
 
-    /** Read-only validation for foreign-server references and ownership collisions. */
-    default void validateForeignServerAccess(Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-            Set<ForeignServerScope> transitionScope, Set<Identity> identities,
-            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress) throws PostgreSqlClientException {
-        if (!mappings.isEmpty() || !usages.isEmpty() || !transitionScope.isEmpty()) {
+    /** Read-only validation for foreign-server and foreign-data-wrapper USAGE references. */
+    default void validateForeignServerAccess(Set<ForeignServerScope> usages,
+            Set<ForeignServerScope> transitionScope, Set<ForeignDataWrapperScope> wrapperUsages,
+            Set<ForeignDataWrapperScope> wrapperScope, Set<Identity> identities,
+            ForeignServerWriteProgress progress) throws PostgreSqlClientException {
+        if (!usages.isEmpty() || !transitionScope.isEmpty() || !wrapperUsages.isEmpty() || !wrapperScope.isEmpty()) {
             throw new PostgreSqlClientException("PostgreSQL client does not support foreign-server access");
         }
     }
 
-    /** Reconcile only the exact foreign-server/role pairs in scope. */
+    /** Reconcile only the exact foreign-server and foreign-data-wrapper/role pairs in scope. */
     default void synchronizeForeignServerAccess(Set<ForeignServerScope> transitionScope,
-            Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress)
+            Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
+            Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress)
             throws PostgreSqlClientException {
-        if (!transitionScope.isEmpty() || !mappings.isEmpty() || !usages.isEmpty()) {
+        if (!transitionScope.isEmpty() || !usages.isEmpty() || !wrapperScope.isEmpty() || !wrapperUsages.isEmpty()) {
             throw new PostgreSqlClientException("PostgreSQL client does not support foreign-server access");
         }
     }

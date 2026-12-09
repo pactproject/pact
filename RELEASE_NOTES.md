@@ -1,3 +1,35 @@
+# PACT 12
+
+## Changes
+
+- PostgreSQL reconciles direct `USAGE` grants on the extension-provided
+  `dblink_fdw` wrapper and developer-created foreign servers. PACT does not
+  install extensions, create or alter servers, or manage user mappings. The
+  PostgreSQL README now documents PostgreSQL 18 SCRAM pass-through, exact
+  runtime grants, and a two-argument `dblink(text, text)` query example.
+- Legacy `userMapping` declarations remain readable for compatibility but are
+  ignored. Existing mappings created by PACT 11 remain in PostgreSQL and need
+  operator-managed removal if no longer required.
+- PostgreSQL plugin is 1.0.4. Helm chart 1.2.1 defaults to image 12; other
+  plugin versions are unchanged.
+
+## Upgrade from 11
+
+Use the bundled PostgreSQL plugin rebuilt for this release. Review declarations
+that include `userMapping`: PACT 12 no longer creates, updates, or removes those
+mappings. Remove mappings created by PACT 11 manually if they are no longer
+needed. Declare direct server `USAGE` and wrapper `USAGE` explicitly where
+required; authoritative reconciliation can revoke undeclared direct grants in
+participating database scopes. See the PostgreSQL module's [dblink guide]
+(pact-postgresql/README.md#postgresql-18-dblink-scram-pass-through).
+
+For SCRAM pass-through, keep the application's original password for its local
+PostgreSQL login. The PACT identity Secret must contain the same precomputed
+SCRAM verifier on both clusters; the verifier is not the application's login
+password.
+
+---
+
 # PACT 11
 
 ## Changes
@@ -45,7 +77,8 @@ scope, so declare all intended permissions and use one writer per overlapping
 scope. Unused configured backends still receive no empty state.
 
 See the PostgreSQL module's [role membership](pact-postgresql/README.md#role-memberships)
-and [dblink](pact-postgresql/README.md#scram-pass-through-with-dblink) examples.
+and [dblink](https://github.com/pactproject/pact/blob/image-v11/pact-postgresql/README.md#scram-pass-through-with-dblink)
+examples.
 Both features opt in through explicit declarations and require authoritative
 mode. Plan a handover for any existing manually created user mappings.
 

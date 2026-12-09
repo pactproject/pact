@@ -8,7 +8,6 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeType;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.Ownership;
@@ -445,15 +444,13 @@ class GrantCompilerTest {
     }
 
     @Test
-    void compilesForeignServerMappingAndUsageWithoutOrdinaryAclGrants() {
+    void compilesForeignServerUsageAndIgnoresLegacyMappingWithoutOrdinaryAclGrants() {
         var state = state(foreignServerAccess("app_user", "analytics", "app_link",
                 Map.of("userMapping", Value.object(Map.of("remoteUser", Value.string("remote_app"))),
                         "permissions", permissions(Map.of("foreignServer", Set.of("USAGE"))))));
 
         var compiled = GrantCompiler.compileState(state, "postgres");
 
-        assertEquals(Set.of(new ForeignServerMapping("analytics", "app_link", "app_user", "remote_app")),
-                compiled.foreignServerMappings());
         assertEquals(Set.of(new ForeignServerScope("analytics", "app_link", "app_user")),
                 compiled.foreignServerUsages());
         assertEquals(Set.of(), compiled.grants());
@@ -463,31 +460,26 @@ class GrantCompilerTest {
     }
 
     @Test
-    void compilesMappingOnlyAndUsageOnlyDeclarations() {
+    void ignoresLegacyMappingOnlyAndCompilesUsageOnlyDeclarations() {
         var mapping = GrantCompiler.compileState(state(foreignServerAccess("app_user", "analytics", "app_link",
-                Map.of("userMapping", Value.object(Map.of("remoteUser", Value.string("remote_app")))))), "postgres");
-        assertEquals(1, mapping.foreignServerMappings().size());
+                Map.of("userMapping", Value.object(Map.of("unexpected", Value.string("ignored")))))), "postgres");
+        assertTrue(mapping.foreignServerScope().isEmpty());
         assertTrue(mapping.foreignServerUsages().isEmpty());
 
         var usage = GrantCompiler.compileState(state(foreignServerAccess("app_user", "analytics", "app_link",
                 Map.of("permissions", permissions(Map.of("foreignServer", Set.of("USAGE")))))), "postgres");
-        assertTrue(usage.foreignServerMappings().isEmpty());
         assertEquals(Set.of(new ForeignServerScope("analytics", "app_link", "app_user")), usage.foreignServerUsages());
     }
 
     @Test
     void rejectsInvalidForeignServerTargetsFieldsAndPrivileges() {
-        assertInvalid(foreignServerAccess("alice", "*", "app_link", Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string("remote"))))));
-        assertInvalid(foreignServerAccess("alice", "analytics", "*", Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string("remote"))))));
+        assertInvalid(foreignServerAccess("alice", "*", "app_link", Map.of("permissions",
+                permissions(Map.of("foreignServer", Set.of("USAGE"))))));
+        assertInvalid(foreignServerAccess("alice", "analytics", "*", Map.of("permissions",
+                permissions(Map.of("foreignServer", Set.of("USAGE"))))));
         assertInvalid(new Access("alice", new Resource("postgres", Map.of("database", "analytics",
-                "foreignServer", "app_link", "schema", "public")), Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string("remote"))))));
-        assertInvalid(foreignServerAccess("alice", "analytics", "app_link", Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string(" "))))));
-        assertInvalid(foreignServerAccess("alice", "analytics", "app_link", Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string("remote"), "password", Value.string("secret"))))));
+                "foreignServer", "app_link", "schema", "public")), Map.of("permissions",
+                permissions(Map.of("foreignServer", Set.of("USAGE"))))));
         assertInvalid(foreignServerAccess("alice", "analytics", "app_link", Map.of("permissions",
                 permissions(Map.of("foreignServer", Set.of("SELECT"))))));
         assertInvalid(foreignServerAccess("alice", "analytics", "app_link", Map.of("permissions",
@@ -497,13 +489,39 @@ class GrantCompilerTest {
     }
 
     @Test
-    void rejectsConflictingMappingsForTheSameDatabaseServerAndPrincipal() {
+    void legacyMappingsDoNotConflictOrBecomeManagedState() {
         var first = foreignServerAccess("alice", "analytics", "app_link", Map.of("userMapping",
                 Value.object(Map.of("remoteUser", Value.string("remote_a")))));
         var second = foreignServerAccess("alice", "analytics", "app_link", Map.of("userMapping",
                 Value.object(Map.of("remoteUser", Value.string("remote_b")))));
-        assertThrows(IllegalArgumentException.class,
-                () -> GrantCompiler.compileState(state(first, second), "postgres"));
+        var compiled = GrantCompiler.compileState(state(first, second), "postgres");
+        assertTrue(compiled.foreignServerUsages().isEmpty());
+        assertTrue(compiled.foreignServerScope().isEmpty());
+    }
+
+    @Test
+    void compilesDblinkFdWUsageInItsDatabaseScopedDeclaration() {
+        var access = new Access("developer", new Resource("postgres", Map.of(
+                "database", "analytics", "foreignDataWrapper", "dblink_fdw")),
+                Map.of("permissions", permissions(Map.of("foreignDataWrapper", Set.of("USAGE")))));
+        var compiled = GrantCompiler.compileState(state(access), "postgres");
+        assertEquals(Set.of(new io.github.pactproject.postgresql.model.ForeignDataWrapperScope(
+                "analytics", "dblink_fdw", "developer")), compiled.foreignDataWrapperUsages());
+        assertTrue(compiled.grants().isEmpty());
+        assertTrue(GrantCompiler.databases(state(access), "postgres").isEmpty());
+    }
+
+    @Test
+    void rejectsUnsupportedForeignDataWrapperTargetsAndPrivileges() {
+        assertInvalid(new Access("developer", new Resource("postgres", Map.of(
+                "database", "analytics", "foreignDataWrapper", "other_fdw")),
+                Map.of("permissions", permissions(Map.of("foreignDataWrapper", Set.of("USAGE"))))));
+        assertInvalid(new Access("developer", new Resource("postgres", Map.of(
+                "database", "analytics", "foreignDataWrapper", "dblink_fdw")),
+                Map.of("permissions", permissions(Map.of("foreignDataWrapper", Set.of("CREATE"))))));
+        assertInvalid(new Access("developer", new Resource("postgres", Map.of(
+                "database", "analytics", "foreignDataWrapper", "dblink_fdw")),
+                Map.of("permissions", permissions(Map.of("database", Set.of("CONNECT"))))));
     }
 
     private static Access foreignServerAccess(String role, String database, String server,

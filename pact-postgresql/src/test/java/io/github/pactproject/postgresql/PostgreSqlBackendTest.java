@@ -18,7 +18,7 @@ import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.Ownership;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.Privilege;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import org.junit.jupiter.api.Test;
 
@@ -30,6 +30,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -187,25 +188,20 @@ class PostgreSqlBackendTest {
     }
 
     @Test
-    void foreignServerReconciliationIsScopedAndLeavesOrdinaryAclsAlone() throws Exception {
+    void dblinkReconciliationManagesOnlyForeignServerUsageAndLeavesOrdinaryAclsAlone() throws Exception {
         var client = new FakeClient();
         var backend = new PostgreSqlBackend("postgres", client);
         var previous = foreignServerState("alice", "analytics", "app_link", "remote_old", true);
         var desired = foreignServerState("alice", "analytics", "app_link", "remote_new", false);
-        var unrelatedMapping = new ForeignServerMapping("analytics", "other_link", "bob", "remote_bob");
         var unrelatedAcl = grant("analytics", "bob", Privilege.CONNECT);
-        client.actualForeignMappings.add(new ForeignServerMapping("analytics", "app_link", "alice", "remote_old"));
-        client.actualForeignMappings.add(unrelatedMapping);
         client.actualForeignUsages.add(new ForeignServerScope("analytics", "app_link", "alice"));
         client.actual.add(unrelatedAcl);
 
         var transaction = backend.prepareTransaction(previous, desired);
         assertEquals(List.of(Set.of()), client.grantReadScopes);
-        assertTrue(client.operations.isEmpty(), "Preparation must not write identities, mappings, or ACLs");
+        assertTrue(client.operations.isEmpty(), "Preparation must not write identities or ACLs");
         transaction.apply();
 
-        assertEquals(Set.of(new ForeignServerMapping("analytics", "app_link", "alice", "remote_new"),
-                unrelatedMapping), client.actualForeignMappings);
         assertTrue(client.actualForeignUsages.isEmpty());
         assertEquals(Set.of(unrelatedAcl), client.actual);
         assertEquals(List.of(Set.of()), client.grantSyncScopes);
@@ -214,63 +210,93 @@ class PostgreSqlBackendTest {
     }
 
     @Test
-    void foreignServerCollisionFailsDuringPrepareBeforeIdentityOrAclWrites() {
+    void dblinkDeclarationDoesNotInspectOrMutateAnyUserMapping() throws Exception {
         var client = new FakeClient();
-        client.actualForeignMappings.add(new ForeignServerMapping("analytics", "app_link", "alice", "unmanaged"));
         var backend = new PostgreSqlBackend("postgres", client);
-        var desired = new PactState(Set.of(foreignServerAccess("alice", "analytics", "app_link", "remote"),
-                new Access("alice", new Resource("postgres", Map.of("database", "analytics")),
-                        Map.of("permissions", Value.object(Map.of("database",
-                                Value.set(Set.of(Value.string("CONNECT")))))))),
-                Set.of(new Identity("postgres", "new-user", true, null, null, null)));
+        var desired = foreignServerState("alice", "analytics", "app_link", "ignored legacy value", true);
 
-        assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
-        assertTrue(client.operations.isEmpty());
-        assertTrue(client.actual.isEmpty());
-        assertEquals(Set.of(new ForeignServerMapping("analytics", "app_link", "alice", "unmanaged")),
-                client.actualForeignMappings);
-        assertTrue(client.desiredIdentities.isEmpty());
+        backend.prepareTransaction(PactState.empty(), desired).apply();
+        assertEquals(Set.of(new ForeignServerScope("analytics", "app_link", "alice")), client.actualForeignUsages);
+        assertTrue(client.operations.contains("foreign-server-usages"));
+        assertFalse(client.operations.toString().contains("mapping"));
     }
 
     @Test
-    void lostForeignServerWriteResponseAndFailedCompensationRetryWithAttemptedScope() throws Exception {
+    void lostForeignServerUsageWriteResponseAndFailedCompensationRetryWithAttemptedScope() throws Exception {
         var client = new FakeClient();
         var backend = new PostgreSqlBackend("postgres", client);
         var desired = foreignServerState("alice", "analytics", "app_link", "remote", true);
-        var attemptedMapping = new ForeignServerMapping("analytics", "app_link", "alice", "remote");
+        var attemptedScope = new ForeignServerScope("analytics", "app_link", "alice");
         var transaction = backend.prepareTransaction(PactState.empty(), desired);
         client.failForeignAfterWrite = true;
 
         assertThrows(BackendOperationException.class, transaction::apply,
                 "Simulate a lost response after PostgreSQL accepted the mapping change");
-        assertTrue(client.actualForeignMappings.contains(attemptedMapping));
+        assertTrue(client.actualForeignUsages.contains(attemptedScope));
         client.failForeignBeforeWrite = true;
         assertThrows(BackendOperationException.class, transaction::rollback,
                 "Compensation can also fail before it reaches PostgreSQL");
-        assertTrue(client.actualForeignMappings.contains(attemptedMapping));
+        assertTrue(client.actualForeignUsages.contains(attemptedScope));
 
         backend.prepareTransaction(PactState.empty(), PactState.empty(), Set.of(desired)).apply();
-        assertTrue(client.actualForeignMappings.isEmpty(),
-                "Retry with the retained attempted declaration must clean its exact pair");
         assertTrue(client.actualForeignUsages.isEmpty());
+    }
+
+    @Test
+    void rollbackDoesNotReconcileForeignDataWrapperScopeWhenApplyFailedBeforeItsWrite() throws Exception {
+        var client = new FakeClient();
+        var backend = new PostgreSqlBackend("postgres", client);
+        var scope = new ForeignDataWrapperScope("analytics", "dblink_fdw", "alice");
+        client.actualForeignWrapperUsages.add(scope);
+        var desired = foreignDataWrapperState("alice", "analytics", true);
+        var transaction = backend.prepareTransaction(PactState.empty(), desired);
+        client.failForeignBeforeWrite = true;
+
+        assertThrows(BackendOperationException.class, transaction::apply);
+        transaction.rollback();
+
+        assertEquals(Set.of(scope), client.actualForeignWrapperUsages,
+                "A failed earlier operation must not revoke an untouched wrapper grant");
+    }
+
+    @Test
+    void rollbackRestoresForeignDataWrapperUsageAfterPartialApply() throws Exception {
+        var client = new FakeClient();
+        var backend = new PostgreSqlBackend("postgres", client);
+        var scope = new ForeignDataWrapperScope("analytics", "dblink_fdw", "alice");
+        client.actualForeignWrapperUsages.add(scope);
+        var previous = foreignDataWrapperState("alice", "analytics", true);
+        var transaction = backend.prepareTransaction(previous, PactState.empty());
+        client.failForeignAfterWrite = true;
+
+        assertThrows(BackendOperationException.class, transaction::apply);
+        assertTrue(client.actualForeignWrapperUsages.isEmpty());
+        transaction.rollback();
+
+        assertEquals(Set.of(scope), client.actualForeignWrapperUsages);
     }
 
     private static PactState foreignServerState(String role, String database, String server,
             String remoteUser, boolean usage) {
         var attributes = new java.util.HashMap<String, Value>();
-        attributes.put("userMapping", Value.object(Map.of("remoteUser", Value.string(remoteUser))));
+        attributes.put("userMapping", Value.string(remoteUser));
         if (usage) attributes.put("permissions", Value.object(Map.of("foreignServer",
                 Value.set(Set.of(Value.string("USAGE"))))));
         return new PactState(Set.of(foreignServerAccess(role, database, server, attributes)));
     }
 
-    private static Access foreignServerAccess(String role, String database, String server, String remoteUser) {
-        return foreignServerAccess(role, database, server, Map.of("userMapping",
-                Value.object(Map.of("remoteUser", Value.string(remoteUser)))));
-    }
-
     private static Access foreignServerAccess(String role, String database, String server, Map<String, Value> attributes) {
         return new Access(role, new Resource("postgres", Map.of("database", database, "foreignServer", server)), attributes);
+    }
+
+    private static PactState foreignDataWrapperState(String role, String database, boolean usage) {
+        Map<String, Value> attributes = usage
+                ? Map.of("permissions", Value.object(Map.of("foreignDataWrapper",
+                        Value.set(Set.of(Value.string("USAGE"))))))
+                : Map.of();
+        return new PactState(Set.of(new Access(role,
+                new Resource("postgres", Map.of("database", database, "foreignDataWrapper", "dblink_fdw")),
+                attributes)));
     }
 
     @Test
@@ -399,8 +425,8 @@ class PostgreSqlBackendTest {
         private boolean failOnRead;
         private String failBeforeDatabase;
         private int identityReconciliationCount;
-        private final Set<ForeignServerMapping> actualForeignMappings = new HashSet<>();
         private final Set<ForeignServerScope> actualForeignUsages = new HashSet<>();
+        private final Set<ForeignDataWrapperScope> actualForeignWrapperUsages = new HashSet<>();
         private final List<Set<String>> grantReadScopes = new ArrayList<>();
         private final List<Set<String>> grantSyncScopes = new ArrayList<>();
         private final List<Set<ForeignServerScope>> foreignServerSyncScopes = new ArrayList<>();
@@ -421,23 +447,16 @@ class PostgreSqlBackendTest {
         }
 
         @Override
-        public void validateForeignServerAccess(Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-                Set<ForeignServerScope> transitionScope, Set<Identity> identities,
-                Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress) throws PostgreSqlClientException {
-            for (ForeignServerMapping mapping : mappings) {
-                boolean collision = actualForeignMappings.stream().anyMatch(actual ->
-                        actual.database().equals(mapping.database())
-                                && actual.foreignServer().equals(mapping.foreignServer())
-                                && actual.role().equals(mapping.role())
-                                && !knownOwnedMappings.contains(actual));
-                if (collision) throw new PostgreSqlClientException("Foreign-server mapping collision");
-            }
+        public void validateForeignServerAccess(Set<ForeignServerScope> usages,
+                Set<ForeignServerScope> transitionScope, Set<ForeignDataWrapperScope> wrapperUsages,
+                Set<ForeignDataWrapperScope> wrapperScope, Set<Identity> identities,
+                ForeignServerWriteProgress progress) throws PostgreSqlClientException {
         }
 
         @Override
         public void synchronizeForeignServerAccess(Set<ForeignServerScope> transitionScope,
-                Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-                Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress)
+                Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
+                Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress)
                 throws PostgreSqlClientException {
             foreignServerSyncScopes.add(Set.copyOf(transitionScope));
             if (failForeignBeforeWrite) {
@@ -446,23 +465,15 @@ class PostgreSqlBackendTest {
             }
             for (ForeignServerScope scope : transitionScope) {
                 progress.scopeAttempted(scope);
-                ForeignServerMapping actualMapping = actualForeignMappings.stream()
-                        .filter(actual -> ForeignServerScope.of(actual).equals(scope)).findFirst().orElse(null);
-                ForeignServerMapping wantedMapping = mappings.stream()
-                        .filter(wanted -> ForeignServerScope.of(wanted).equals(scope)).findFirst().orElse(null);
-                if (wantedMapping == null && actualMapping != null && knownOwnedMappings.contains(actualMapping)) {
-                    progress.mappingAttempted(actualMapping);
-                    actualForeignMappings.remove(actualMapping);
-                } else if (wantedMapping != null && !wantedMapping.equals(actualMapping)) {
-                    progress.mappingAttempted(wantedMapping);
-                    if (actualMapping != null && knownOwnedMappings.contains(actualMapping)) {
-                        actualForeignMappings.remove(actualMapping);
-                    }
-                    actualForeignMappings.add(wantedMapping);
-                }
                 actualForeignUsages.remove(scope);
                 if (usages.contains(scope)) actualForeignUsages.add(scope);
             }
+            for (ForeignDataWrapperScope scope : wrapperScope) {
+                progress.wrapperScopeAttempted(scope);
+                actualForeignWrapperUsages.remove(scope);
+                if (wrapperUsages.contains(scope)) actualForeignWrapperUsages.add(scope);
+            }
+            if (!transitionScope.isEmpty()) operations.add("foreign-server-usages");
             if (failForeignAfterWrite) {
                 failForeignAfterWrite = false;
                 throw new PostgreSqlClientException("Foreign-server write response was lost");

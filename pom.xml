@@ -3,13 +3,13 @@
 
     <groupId>io.github.pactproject</groupId>
     <artifactId>pact</artifactId>
-    <version>11</version>
+    <version>12</version>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
         <java.version>21</java.version>
-        <pact.api.version>11</pact.api.version>
+        <pact.api.version>12</pact.api.version>
         <maven.compiler.plugin.version>3.16.0</maven.compiler.plugin.version>
         <maven.jar.plugin.version>3.4.2</maven.jar.plugin.version>
         <maven.surefire.plugin.version>3.2.5</maven.surefire.plugin.version>

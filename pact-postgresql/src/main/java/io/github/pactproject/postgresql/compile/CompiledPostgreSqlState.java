@@ -5,8 +5,8 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.Ownership;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 
 import java.util.Set;
 
@@ -16,9 +16,9 @@ public record CompiledPostgreSqlState(
         Set<DefaultPrivilegeScope> defaultPrivilegeScopes,
         Set<DefaultPrivilegeOverride> defaultPrivilegeOverrides,
         Set<Ownership> ownerships,
-        Set<ForeignServerMapping> foreignServerMappings,
         Set<ForeignServerScope> foreignServerUsages,
-        Set<ForeignServerScope> foreignServerScope
+        Set<ForeignServerScope> foreignServerScope,
+        Set<ForeignDataWrapperScope> foreignDataWrapperUsages
 ) {
     public CompiledPostgreSqlState {
         grants = Set.copyOf(grants);
@@ -26,8 +26,8 @@ public record CompiledPostgreSqlState(
         defaultPrivilegeScopes = Set.copyOf(defaultPrivilegeScopes);
         defaultPrivilegeOverrides = Set.copyOf(defaultPrivilegeOverrides);
         ownerships = Set.copyOf(ownerships);
-        foreignServerMappings = Set.copyOf(foreignServerMappings);
         foreignServerUsages = Set.copyOf(foreignServerUsages);
         foreignServerScope = Set.copyOf(foreignServerScope);
+        foreignDataWrapperUsages = Set.copyOf(foreignDataWrapperUsages);
     }
 }

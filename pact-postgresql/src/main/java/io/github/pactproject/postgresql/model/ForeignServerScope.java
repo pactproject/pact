@@ -8,9 +8,4 @@ public record ForeignServerScope(String database, String foreignServer, String r
             throw new IllegalArgumentException("PostgreSQL foreignServer scope names must not be blank");
         }
     }
-
-    public static ForeignServerScope of(ForeignServerMapping mapping) {
-        return new ForeignServerScope(mapping.database(), mapping.foreignServer(), mapping.role());
-    }
-
 }

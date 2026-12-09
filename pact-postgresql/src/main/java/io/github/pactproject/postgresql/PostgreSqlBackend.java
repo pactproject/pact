@@ -17,7 +17,7 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.Ownership;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -79,12 +79,14 @@ public final class PostgreSqlBackend implements Backend {
                 compileIdentities(previousState);
         Set<Identity> desiredIdentities =
                 compileIdentities(desiredState);
-        Set<ForeignServerMapping> desiredMappings = desired.foreignServerMappings();
         Set<ForeignServerScope> desiredUsages = desired.foreignServerUsages();
-        Set<ForeignServerMapping> knownOwnedMappings = new HashSet<>(previous.foreignServerMappings());
         Set<ForeignServerScope> foreignServerScope = new HashSet<>();
         addForeignServerScope(foreignServerScope, previous);
         addForeignServerScope(foreignServerScope, desired);
+        Set<ForeignDataWrapperScope> desiredWrapperUsages = desired.foreignDataWrapperUsages();
+        Set<ForeignDataWrapperScope> wrapperScope = new HashSet<>(previous.foreignDataWrapperUsages());
+        wrapperScope.addAll(desiredWrapperUsages);
+        Set<ForeignDataWrapperScope> recoveryWrapperScope = new HashSet<>();
         Set<String> managedMembers = desiredIdentities.stream().filter(identity -> identity.roleMemberships().isPresent())
                 .map(Identity::principal).collect(java.util.stream.Collectors.toUnmodifiableSet());
         Set<Identity> previousMemberships = previousIdentities.stream()
@@ -104,7 +106,8 @@ public final class PostgreSqlBackend implements Backend {
             databases.addAll(GrantCompiler.databases(recoveryState, id));
             defaultScopes.addAll(recovery.defaultPrivilegeScopes());
             addForeignServerScope(foreignServerScope, recovery);
-            knownOwnedMappings.addAll(recovery.foreignServerMappings());
+            recoveryWrapperScope.addAll(recovery.foreignDataWrapperUsages());
+            wrapperScope.addAll(recovery.foreignDataWrapperUsages());
         }
         Set<String> scope = Set.copyOf(databases);
         Set<DefaultPrivilegeScope> transitionDefaultScopes =
@@ -116,8 +119,8 @@ public final class PostgreSqlBackend implements Backend {
             client.validateOwnerships(desired.ownerships(), desiredIdentities.stream()
                     .filter(Identity::ensure).map(Identity::principal)
                     .collect(java.util.stream.Collectors.toUnmodifiableSet()));
-            client.validateForeignServerAccess(desiredMappings, desiredUsages, Set.copyOf(foreignServerScope),
-                    desiredIdentities, Set.copyOf(knownOwnedMappings), foreignServerProgress);
+            client.validateForeignServerAccess(desiredUsages, Set.copyOf(foreignServerScope), desiredWrapperUsages,
+                    Set.copyOf(wrapperScope), desiredIdentities, foreignServerProgress);
             observedGrants = client.getManagedGrants(scope);
             client.getManagedDefaultPrivileges(
                     transitionDefaultScopes
@@ -153,8 +156,8 @@ public final class PostgreSqlBackend implements Backend {
                     client.validateOwnerships(desired.ownerships(), desiredIdentities.stream()
                             .filter(Identity::ensure).map(Identity::principal)
                             .collect(java.util.stream.Collectors.toUnmodifiableSet()));
-                    client.validateForeignServerAccess(desiredMappings, desiredUsages, Set.copyOf(foreignServerScope),
-                            desiredIdentities, Set.copyOf(knownOwnedMappings), foreignServerProgress);
+                    client.validateForeignServerAccess(desiredUsages, Set.copyOf(foreignServerScope), desiredWrapperUsages,
+                            Set.copyOf(wrapperScope), desiredIdentities, foreignServerProgress);
                 } catch (PostgreSqlClientException e) {
                     throw new BackendOperationException("Failed to validate PostgreSQL references before writes for backend '"
                             + id + "'", e);
@@ -174,8 +177,8 @@ public final class PostgreSqlBackend implements Backend {
                         previousIdentities,
                         desiredIdentities
                 );
-                synchronizeForeignServerAccess(foreignServerScope, desiredMappings, desiredUsages,
-                        Set.copyOf(knownOwnedMappings), foreignServerProgress, "apply");
+                synchronizeForeignServerAccess(foreignServerScope, desiredUsages, wrapperScope,
+                        desiredWrapperUsages, foreignServerProgress, "apply");
                 synchronize(
                         scope,
                         desiredGrants,
@@ -206,14 +209,14 @@ public final class PostgreSqlBackend implements Backend {
                                 + id + "'", e);
                     }
                 }
-                Set<ForeignServerMapping> rollbackMappings = new HashSet<>(knownOwnedMappings);
-                rollbackMappings.addAll(foreignServerProgress.attemptedMappings());
                 var rollbackScope = new HashSet<>(foreignServerProgress.attemptedScopes());
                 addForeignServerScope(rollbackScope, previous);
+                var rollbackWrapperScope = new HashSet<>(previous.foreignDataWrapperUsages());
+                rollbackWrapperScope.addAll(recoveryWrapperScope);
+                rollbackWrapperScope.addAll(foreignServerProgress.attemptedWrapperScopes());
                 try {
-                    synchronizeForeignServerAccess(rollbackScope, previous.foreignServerMappings(),
-                            previous.foreignServerUsages(), Set.copyOf(rollbackMappings),
-                            foreignServerProgress, "rollback");
+                    synchronizeForeignServerAccess(rollbackScope, previous.foreignServerUsages(), rollbackWrapperScope,
+                            previous.foreignDataWrapperUsages(), foreignServerProgress, "rollback");
                 } catch (BackendException foreignFailure) {
                     if (membershipFailure == null) membershipFailure = foreignFailure;
                     else membershipFailure.addSuppressed(foreignFailure);
@@ -236,11 +239,11 @@ public final class PostgreSqlBackend implements Backend {
     }
 
     private void synchronizeForeignServerAccess(Set<ForeignServerScope> scope,
-            Set<ForeignServerMapping> mappings, Set<ForeignServerScope> usages,
-            Set<ForeignServerMapping> knownOwnedMappings, ForeignServerWriteProgress progress, String operation)
+            Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
+            Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress, String operation)
             throws BackendException {
         try {
-            client.synchronizeForeignServerAccess(scope, mappings, usages, knownOwnedMappings, progress);
+            client.synchronizeForeignServerAccess(scope, usages, wrapperScope, wrapperUsages, progress);
         } catch (PostgreSqlClientException e) {
             throw new BackendOperationException("Failed to " + operation
                     + " PostgreSQL foreign-server access for backend '" + id + "'", e);

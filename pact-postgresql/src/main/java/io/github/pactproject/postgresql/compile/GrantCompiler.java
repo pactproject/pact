@@ -16,8 +16,8 @@ import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.Privilege;
 import io.github.pactproject.postgresql.model.RoutineSignature;
-import io.github.pactproject.postgresql.model.ForeignServerMapping;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
+import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -44,13 +44,19 @@ public final class GrantCompiler {
         Set<DefaultPrivilegeScope> defaultScopes = new HashSet<>();
         Set<DefaultPrivilegeOverride> overrides = new HashSet<>();
         Map<GrantTarget, String> owners = new java.util.HashMap<>();
-        Map<ForeignServerScope, ForeignServerMapping> mappings = new java.util.HashMap<>();
         Set<ForeignServerScope> serverScope = new HashSet<>();
         Set<ForeignServerScope> serverUsages = new HashSet<>();
+        Set<ForeignDataWrapperScope> wrapperUsages = new HashSet<>();
 
         for (Access access : state.accesses()) {
             if (access.resource().target().containsKey("foreignServer")) {
-                serverScope.add(compileForeignServerAccess(access, backendId, mappings, serverUsages));
+                ForeignServerScope scope = compileForeignServerAccess(access, backendId, serverUsages);
+                if (scope != null) serverScope.add(scope);
+                continue;
+            }
+            if (access.resource().target().containsKey("foreignDataWrapper")) {
+                ForeignDataWrapperScope scope = compileForeignDataWrapperAccess(access, backendId);
+                if (scope != null) wrapperUsages.add(scope);
                 continue;
             }
             GrantTarget target = target(access, backendId);
@@ -157,23 +163,24 @@ public final class GrantCompiler {
                 overrides,
                 owners.entrySet().stream().map(entry -> new Ownership(entry.getKey(), entry.getValue()))
                         .collect(java.util.stream.Collectors.toUnmodifiableSet()),
-                Set.copyOf(mappings.values()),
                 serverUsages,
-                serverScope
+                serverScope,
+                wrapperUsages
         );
     }
 
     public static Set<String> databases(PactState state, String backendId) {
         Set<String> result = new HashSet<>();
         for (Access access : state.accesses()) {
-            if (access.resource().target().containsKey("foreignServer")) continue;
+            if (access.resource().target().containsKey("foreignServer")
+                    || access.resource().target().containsKey("foreignDataWrapper")) continue;
             result.add(target(access, backendId).database());
         }
         return Set.copyOf(result);
     }
 
     private static ForeignServerScope compileForeignServerAccess(Access access, String backendId,
-            Map<ForeignServerScope, ForeignServerMapping> mappings, Set<ForeignServerScope> usages) {
+            Set<ForeignServerScope> usages) {
         if (!backendId.equals(access.resource().backendId())) {
             throw new IllegalArgumentException("Access backend '" + access.resource().backendId()
                     + "' does not match PostgreSQL backend '" + backendId + "'");
@@ -202,20 +209,8 @@ public final class GrantCompiler {
             }
         }
         var key = new ForeignServerScope(database, server, access.principal());
-        Value mappingValue = access.attributes().get("userMapping");
-        if (mappingValue != null) {
-            ObjectValue mapping = objectValue(mappingValue, "userMapping");
-            if (!mapping.values().keySet().equals(Set.of("remoteUser"))
-                    || !(mapping.values().get("remoteUser") instanceof StringValue remoteUser)
-                    || remoteUser.value().isBlank() || remoteUser.value().indexOf('\0') >= 0) {
-                throw new IllegalArgumentException("PostgreSQL userMapping.remoteUser must be a non-blank string");
-            }
-            ForeignServerMapping compiled = new ForeignServerMapping(database, server, access.principal(), remoteUser.value());
-            ForeignServerMapping previous = mappings.putIfAbsent(key, compiled);
-            if (previous != null && !previous.equals(compiled)) {
-                throw new IllegalArgumentException("Conflicting PostgreSQL user mappings for " + database + "/" + server + "/" + access.principal());
-            }
-        }
+        // userMapping is accepted for compatibility with persisted v11 declarations.
+        // PostgreSQL user mappings are intentionally outside PACT's managed state.
         Value permissionsValue = access.attributes().get("permissions");
         if (permissionsValue != null) {
             ObjectValue permissions = objectValue(permissionsValue, "permissions");
@@ -229,10 +224,42 @@ public final class GrantCompiler {
                 usages.add(key);
             }
         }
-        if (mappingValue == null && permissionsValue == null) {
-            throw new IllegalArgumentException("PostgreSQL foreignServer access requires userMapping or permissions.foreignServer");
+        if (permissionsValue == null) {
+            if (access.attributes().containsKey("userMapping")) return null; // Legacy mapping-only declaration: accepted, ignored.
+            throw new IllegalArgumentException("PostgreSQL foreignServer targets require permissions.foreignServer or a legacy userMapping field");
         }
         return key;
+    }
+
+    private static ForeignDataWrapperScope compileForeignDataWrapperAccess(Access access, String backendId) {
+        if (!backendId.equals(access.resource().backendId())) {
+            throw new IllegalArgumentException("Access backend '" + access.resource().backendId()
+                    + "' does not match PostgreSQL backend '" + backendId + "'");
+        }
+        Map<String, String> target = access.resource().target();
+        if (!target.keySet().equals(Set.of("database", "foreignDataWrapper"))
+                || !"dblink_fdw".equals(target.get("foreignDataWrapper"))
+                || target.get("database") == null || target.get("database").isBlank()
+                || access.principal().isBlank()) {
+            throw new IllegalArgumentException("PostgreSQL foreignDataWrapper targets require an exact database and foreignDataWrapper: dblink_fdw");
+        }
+        for (String field : access.attributes().keySet()) {
+            if (!"permissions".equals(field)) {
+                throw new IllegalArgumentException("Unsupported PostgreSQL foreignDataWrapper access field: " + field);
+            }
+        }
+        Value permissionsValue = access.attributes().get("permissions");
+        if (permissionsValue == null) return null;
+        ObjectValue permissions = objectValue(permissionsValue, "permissions");
+        if (!permissions.values().keySet().equals(Set.of("foreignDataWrapper"))) {
+            throw new IllegalArgumentException("PostgreSQL foreignDataWrapper targets support only permissions.foreignDataWrapper");
+        }
+        for (String privilege : privilegeNames(permissions.values().get("foreignDataWrapper"), GrantLevel.DATABASE)) {
+            if (!"USAGE".equalsIgnoreCase(privilege)) throw new IllegalArgumentException("Unsupported PostgreSQL foreignDataWrapper privilege: " + privilege);
+        }
+        Set<String> usages = privilegeNames(permissions.values().get("foreignDataWrapper"), GrantLevel.DATABASE);
+        return usages.stream().anyMatch("USAGE"::equalsIgnoreCase)
+                ? new ForeignDataWrapperScope(target.get("database"), target.get("foreignDataWrapper"), access.principal()) : null;
     }
 
     private static GrantTarget target(Access access, String backendId) {

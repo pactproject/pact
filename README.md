@@ -103,7 +103,7 @@ provide them through the deployment's secret/configuration mechanism.
 | `pact-kubernetes` | Watches `DataAccess` custom resources and reconciles their combined state |
 | `pact-ranger` | Compiles access into managed policies for a configured Apache Ranger service |
 | `pact-artifact-keeper` | Reconciles Artifact Keeper permissions for all target types ([scope and compatibility](pact-artifact-keeper/README.md)) |
-| `pact-postgresql` | Reconciles PostgreSQL object privileges, explicit object ownership, declared role identities, direct role memberships, and passwordless user mappings and USAGE on dblink foreign servers |
+| `pact-postgresql` | Reconciles PostgreSQL object privileges, explicit object ownership, declared role identities, direct role memberships, and selected `dblink_fdw` / foreign-server USAGE grants |
 | `pact-elasticsearch` | Reconciles Elasticsearch 9 native users, index/cluster privileges and existing role assignments |
 | `pact-grafana` | Reconciles existing users' direct folder/dashboard ACLs in one Grafana organization, using exact names or UIDs ([scope and examples](pact-grafana/README.md)) |
 
@@ -191,13 +191,13 @@ secret mechanism rather than baking them into the image.
 
 GitHub Actions builds the image for pull requests and publishes it to GHCR
 when an image version tag is pushed. Prefix release tags with `image-v`; for
-example, to publish and pull release `10`:
+example, to publish and pull release `12`:
 
 ```shell
-python integration/scripts/check-release.py 10
-git tag image-v10
-git push origin image-v10
-docker pull ghcr.io/pactproject/pact:11
+python integration/scripts/check-release.py 12
+git tag image-v12
+git push origin image-v12
+docker pull ghcr.io/pactproject/pact:12
 ```
 
 GHCR package visibility is managed in GitHub; make the package public there if
