@@ -19,7 +19,7 @@ helm upgrade --install pact .\charts\pact `
   --values .\pact-values.yaml
 ```
 
-The chart's default image is `ghcr.io/pactproject/pact:12`. Set a repository
+The chart's default image is `ghcr.io/pactproject/pact:13`. Set a repository
 and version explicitly for the features required by your deployment.
 
 The chart installs a `DataAccess` CRD by default. Set `crd.create: false` when

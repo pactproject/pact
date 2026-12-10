@@ -227,14 +227,14 @@ providers and backends as plugins. Mount a PACT YAML configuration file at
 secret mechanism rather than baking them into the image.
 
 GitHub Actions builds the image for pull requests and publishes it to GHCR
-when an image version tag is pushed. Prefix release tags with `image-v`; for
-example, to publish and pull release `12`:
+when an image version tag is pushed. Prefix release tags with `image-v`; replace
+`N` below with the next release number:
 
 ```shell
-python integration/scripts/check-release.py 12
-git tag image-v12
-git push origin image-v12
-docker pull ghcr.io/pactproject/pact:12
+python integration/scripts/check-release.py N
+git tag image-vN
+git push origin image-vN
+docker pull ghcr.io/pactproject/pact:N
 ```
 
 GHCR package visibility is managed in GitHub; make the package public there if

@@ -1,3 +1,58 @@
+# PACT 13
+
+## Changes
+
+- PostgreSQL now resolves declaration selectors against consistent catalog plans,
+  coordinates overlapping writers, and can preview the resolved state and SQL
+  through `pact-preview` or its HTTP API. Preview remains read-only. Direct ACLs,
+  ownership, identity and membership handling follow the updated PostgreSQL policy
+  contract; see `pact-postgresql/SPEC.ru.md` and the module README.
+- Artifact Keeper repository and project selectors support wildcard names;
+  matching remains scoped to the configured instance and valid selectors with no
+  matches contribute no grants.
+- Kubernetes adds an optional selective periodic reconciliation setting,
+  `reconciliation-backends`, to force unchanged participating backend instances.
+  The new Helm chart can optionally install a PrometheusRule and kube-state-metrics
+  custom-resource config for DataAccess Error alerts.
+- DataAccess finalizers are removed from the provider contract. Deletion proceeds
+  independently of backend cleanup, so upgrade operators should check any failed
+  cleanup before removing the old controller.
+- PACT API/application release is 13. Artifact Keeper is 1.0.2, Kubernetes 1.0.4,
+  and PostgreSQL 1.0.5; unchanged plugin versions remain independent. Helm chart
+  2.0.0 defaults to image 13 because the provider configuration contract changed.
+
+- PostgreSQL reduces repeated catalog scans, Kubernetes source reads and
+  connections when all databases in a backend already match the desired ACLs
+  and owners. PACT still checks current source before applying corrections.
+- PostgreSQL reconciles direct grants across all grantors in each database
+  named by a current declaration. Removing the last reference releases that
+  database with its existing grants and owners. Object names support selectors.
+  Matching declarations combine their grants, and `denyPermissions` subtracts
+  direct privileges. Explicit ownership is reconciled separately.
+- Replace PostgreSQL `defaultPrivileges` rules with grants on matching objects.
+  Native PostgreSQL default ACLs remain in place.
+
+
+## Upgrade from 12
+
+Deploy image `13` with all bundled plugins rebuilt against API 13. Remove
+`finalizers-enabled` from Kubernetes provider configuration and Helm overrides;
+the key is no longer supported. DataAccess deletion no longer waits for backend
+cleanup, so inspect existing failed cleanup before upgrading. If recreating
+DataAccess resources, pause GitOps, stop the old writer, retain identity Secrets,
+remove only PACT's finalizer from verified terminating objects, wait for deletion,
+then recreate the entire declaration set before restarting the writer. Check
+current-generation Ready statuses and application access. The disposable
+[upgrade rehearsal](INTEGRATION_TESTS.md) covers startup with old applied snapshots.
+
+Review PostgreSQL declarations against the current authoritative policy contract,
+particularly removed default-privilege and reconciliation options. Use an
+explicit in-scope empty policy when revoking direct grants; removing the final
+database reference releases it with its current ACLs and owners. See the PostgreSQL
+module README and policy specification for the complete migration details.
+
+---
+
 # PACT 12
 
 ## Changes
