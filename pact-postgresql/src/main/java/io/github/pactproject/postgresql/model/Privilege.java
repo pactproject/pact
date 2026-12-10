@@ -8,7 +8,7 @@ public enum Privilege {
     CONNECT(GrantLevel.DATABASE),
     TEMPORARY(GrantLevel.DATABASE),
     CREATE(GrantLevel.DATABASE, GrantLevel.SCHEMA),
-    USAGE(GrantLevel.SCHEMA, GrantLevel.SEQUENCE),
+    USAGE(GrantLevel.SCHEMA, GrantLevel.SEQUENCE, GrantLevel.FOREIGN_DATA_WRAPPER, GrantLevel.FOREIGN_SERVER),
     SELECT(GrantLevel.TABLE, GrantLevel.COLUMN, GrantLevel.SEQUENCE),
     INSERT(GrantLevel.TABLE, GrantLevel.COLUMN),
     UPDATE(GrantLevel.TABLE, GrantLevel.COLUMN, GrantLevel.SEQUENCE),

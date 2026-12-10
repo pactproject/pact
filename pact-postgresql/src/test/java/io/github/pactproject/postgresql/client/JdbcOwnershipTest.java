@@ -111,6 +111,8 @@ class JdbcOwnershipTest {
         return proxy(Connection.class, (method, args) -> switch (method) {
             case "prepareStatement" -> query((String) args[0], catalog, writes, PreparedStatement.class);
             case "createStatement" -> query(null, catalog, writes, Statement.class);
+            case "createArrayOf" -> proxy(java.sql.Array.class, (arrayMethod, ignored) ->
+                    "getArray".equals(arrayMethod) ? args[1] : null);
             case "getMetaData" -> proxy(DatabaseMetaData.class, (metadataMethod, ignored) ->
                     "getDatabaseMajorVersion".equals(metadataMethod) ? 18 : null);
             default -> null;
@@ -122,6 +124,14 @@ class JdbcOwnershipTest {
         var params = new HashMap<Integer, Object>();
         return proxy(type, (method, args) -> switch (method) {
             case "setString", "setLong" -> { params.put((Integer) args[0], args[1]); yield null; }
+            case "setArray" -> {
+                try {
+                    params.put((Integer) args[0], List.of((String[]) ((java.sql.Array) args[1]).getArray()));
+                } catch (SQLException e) {
+                    throw new AssertionError(e);
+                }
+                yield null;
+            }
             case "executeQuery" -> rows(catalog.apply(sql == null ? (String) args[0] : sql, params));
             case "execute" -> { writes.add((String) args[0]); yield true; }
             default -> null;

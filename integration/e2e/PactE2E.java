@@ -36,13 +36,32 @@ class PactE2E {
             }
             Files.writeString(config, source.replace(desired.toString(), state.toString()));
             elasticsearch.create();
-            String declaration = Files.readString(desired);
-            Files.writeString(state, elasticsearch.declaration(declaration, "read"));
+            String declaration = Files.readString(desired).replace("\r\n", "\n");
+            String readState = elasticsearch.declaration(declaration, "read");
+            Files.writeString(state, readState);
             elasticsearch.assertRevoked();
             try (PactApplication application = PactApplication.create(config, plugins)) {
                 try {
                     application.run();
+                    assertPostgresDirectAclCount(1, "initial PostgreSQL grant");
                     elasticsearch.assertReadOnly();
+
+                    // Keep the database reference in scope while requesting no privileges.
+                    String emptyDatabasePrivileges = readState.replace(
+                            "permissions:\n        database:\n          - CONNECT",
+                            "permissions:\n        database: []");
+                    if (emptyDatabasePrivileges.equals(readState)) {
+                        throw new IllegalArgumentException("PostgreSQL E2E fixture has no CONNECT declaration to transform");
+                    }
+                    Files.writeString(state, emptyDatabasePrivileges);
+                    application.run();
+                    assertPostgresDirectAclCount(0, "empty privileges while the database remains referenced");
+
+                    // Reapply, then remove the final reference. vNext releases this database without revoking its ACL.
+                    Files.writeString(state, readState);
+                    application.run();
+                    assertPostgresDirectAclCount(1, "reapplied PostgreSQL grant");
+
                     Files.writeString(state, elasticsearch.declaration(declaration, "read, write"));
                     application.run();
                     elasticsearch.assertReadWrite();
@@ -54,26 +73,45 @@ class PactE2E {
             }
             elasticsearch.assertRevoked();
             System.out.println("Elasticsearch filesystem E2E: read, write update, scope boundary and revocation verified");
-            try (var connection = DriverManager.getConnection(
-                    "jdbc:postgresql://pact-postgres:5432/postgres",
-                    System.getenv("PACT_POSTGRES_USER"), System.getenv("PACT_POSTGRES_PASSWORD"));
-                 var statement = connection.createStatement();
-                 var rows = statement.executeQuery("""
-                         SELECT count(*) FROM pg_database d
-                         CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
-                         JOIN pg_roles r ON r.oid = a.grantee
-                         WHERE d.datname = 'pact_it' AND r.rolname = 'pact_it_user'
-                         """)) {
-                rows.next();
-                if (rows.getInt(1) != 0) {
-                    throw new IllegalStateException("PostgreSQL E2E grants remain after cleanup");
-                }
-            }
+            assertPostgresDirectAclCount(1, "released PostgreSQL database scope");
+            System.out.println("PostgreSQL filesystem E2E: in-scope revocation and release without revocation verified");
         }
         finally {
+            cleanupPostgresFixture();
             Files.deleteIfExists(config);
             Files.deleteIfExists(state);
             Files.deleteIfExists(directory);
+        }
+    }
+
+    private static void assertPostgresDirectAclCount(int expected, String transition) throws Exception {
+        int actual;
+        try (var connection = DriverManager.getConnection(
+                "jdbc:postgresql://pact-postgres:5432/postgres",
+                System.getenv("PACT_POSTGRES_USER"), System.getenv("PACT_POSTGRES_PASSWORD"));
+             var statement = connection.createStatement();
+             var rows = statement.executeQuery("""
+                     SELECT count(*) FROM pg_database d
+                     CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+                     JOIN pg_roles r ON r.oid = a.grantee
+                     WHERE d.datname = 'pact_it' AND r.rolname = 'pact_it_user'
+                     """)) {
+            rows.next();
+            actual = rows.getInt(1);
+        }
+        if (actual != expected) {
+            throw new IllegalStateException("Expected " + expected + " PostgreSQL direct ACL entries after "
+                    + transition + ", found " + actual);
+        }
+    }
+
+    private static void cleanupPostgresFixture() throws Exception {
+        try (var connection = DriverManager.getConnection(
+                "jdbc:postgresql://pact-postgres:5432/postgres",
+                System.getenv("PACT_POSTGRES_USER"), System.getenv("PACT_POSTGRES_PASSWORD"));
+             var statement = connection.createStatement()) {
+            statement.execute("REVOKE ALL PRIVILEGES ON DATABASE pact_it FROM pact_it_user");
+            statement.execute("DROP ROLE IF EXISTS pact_it_user");
         }
     }
 

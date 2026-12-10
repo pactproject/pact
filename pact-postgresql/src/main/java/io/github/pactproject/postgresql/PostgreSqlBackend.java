@@ -1,50 +1,88 @@
 package io.github.pactproject.postgresql;
 
-import io.github.pactproject.api.Backend;
-import io.github.pactproject.api.BackendTransaction;
-import io.github.pactproject.api.Identity;
-import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.exception.BackendException;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.api.exception.ValidationException;
+import io.github.pactproject.api.*;
+import io.github.pactproject.api.exception.*;
 import io.github.pactproject.postgresql.api.PostgreSqlClient;
 import io.github.pactproject.postgresql.api.PostgreSqlClientException;
-import io.github.pactproject.postgresql.api.ForeignServerWriteProgress;
-import io.github.pactproject.postgresql.compile.GrantCompiler;
-import io.github.pactproject.postgresql.compile.CompiledPostgreSqlState;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
-import io.github.pactproject.postgresql.model.Grant;
-import io.github.pactproject.postgresql.model.Ownership;
-import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
-import io.github.pactproject.postgresql.model.ForeignServerScope;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import io.github.pactproject.postgresql.api.PostgreSqlDatabaseDependencyException;
+import io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan;
+import io.github.pactproject.postgresql.compile.PostgreSqlPolicy;
+import io.github.pactproject.postgresql.model.RoutineSignature;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
 
-public final class PostgreSqlBackend implements Backend {
-    private static final Logger log =
-            LoggerFactory.getLogger(PostgreSqlBackend.class);
+public final class PostgreSqlBackend implements PreviewBackend {
+    private static final String APPLIED_FORMAT = "postgresql-vnext-1";
+    private static final Set<String> SELECTORS = Set.of("schema", "table", "column", "sequence",
+            "function", "procedure", "foreignDataWrapper", "foreignServer");
 
     private final String id;
     private final PostgreSqlClient client;
 
     public PostgreSqlBackend(String id, PostgreSqlClient client) {
-        if (id == null || id.isBlank()) {
-            throw new IllegalArgumentException(
-                    "PostgreSQL backend id must not be blank"
-            );
-        }
+        if (id == null || id.isBlank()) throw new IllegalArgumentException("PostgreSQL backend id must not be blank");
         this.id = id;
         this.client = client;
     }
 
+    @Override public String id() { return id; }
+
+    @Override public boolean requiresCurrentSource() { return true; }
+
+    @Override public String appliedStateFormat() { return APPLIED_FORMAT; }
+
     @Override
-    public String id() {
-        return id;
+    public PactState restoreAppliedSnapshot(PactState snapshot, String format) throws BackendException {
+        if (format != null && !"postgresql-v12".equals(format)) {
+            return PreviewBackend.super.restoreAppliedSnapshot(snapshot, format);
+        }
+        try {
+            Set<Access> accesses = new HashSet<>();
+            for (Access access : snapshot.accesses()) {
+                if (access.attributes().containsKey("defaultPrivileges")) {
+                    throw new ValidationException("Legacy PostgreSQL defaultPrivileges require an approved ACL migration baseline");
+                }
+                Map<String, io.github.pactproject.api.value.Value> attributes = new HashMap<>(access.attributes());
+                attributes.remove("userMapping");
+                accesses.add(new Access(access.principal(), migrateResource(access.resource()), attributes));
+            }
+            Set<Resource> scopes = new HashSet<>();
+            for (Resource scope : snapshot.resourceScopes()) scopes.add(migrateResource(scope));
+            PactState restored = new PactState(accesses, snapshot.identities(), scopes);
+            PostgreSqlPolicy.compile(restored, id, null);
+            return restored;
+        } catch (IllegalArgumentException e) {
+            throw new ValidationException("Invalid legacy PostgreSQL applied declaration for backend '" + id + "'", e);
+        }
+    }
+
+    private static Resource migrateResource(Resource resource) {
+        Map<String, String> target = new HashMap<>(resource.target());
+        for (String key : SELECTORS) {
+            String value = target.get(key);
+            if (value == null) continue;
+            if (key.equals("function") || key.equals("procedure")) {
+                RoutineSignature routine = RoutineSignature.parse(value);
+                String name = escapeSelector(routine.name()).replace("\"", "\"\"");
+                target.put(key, "\"" + name + "\"(" + routine.arguments() + ")");
+            } else {
+                target.put(key, escapeSelector(value));
+            }
+        }
+        return new Resource(resource.backendId(), target);
+    }
+
+    private static String escapeSelector(String text) {
+        return text.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?");
     }
 
     @Override
@@ -62,261 +100,209 @@ public final class PostgreSqlBackend implements Backend {
     }
 
     @Override
-    public BackendTransaction prepareTransaction(
-            PactState previousState,
-            PactState desiredState
-    ) throws BackendException {
-        return prepareTransaction(previousState, desiredState, Set.of());
+    public BackendPreview preview(PactState current, PactState proposed) throws BackendException {
+        validateIdentities(proposed.identities());
+        PostgreSqlPolicy currentPolicy;
+        PostgreSqlPolicy proposedPolicy;
+        try {
+            currentPolicy = PostgreSqlPolicy.compile(current, id, null);
+            proposedPolicy = PostgreSqlPolicy.compile(proposed, id, null);
+        } catch (IllegalArgumentException e) {
+            throw new ValidationException("Invalid PostgreSQL preview policy for backend '" + id + "'", e);
+        }
+        var currentDatabases = new TreeSet<>(currentPolicy.databases().keySet());
+        var proposedDatabases = new TreeSet<>(proposedPolicy.databases().keySet());
+        var entered = new TreeSet<>(proposedDatabases);
+        entered.removeAll(currentDatabases);
+        var released = new TreeSet<>(currentDatabases);
+        released.removeAll(proposedDatabases);
+        PostgreSqlClient.PolicyPreview preview;
+        try {
+            preview = client.previewPolicy(proposedPolicy, current.identities(), proposed.identities());
+        } catch (PostgreSqlClientException e) {
+            throw planningException(e);
+        }
+        var plans = preview.databases();
+        if (plans.values().stream().map(PostgreSqlDatabasePlan::physicalScope).distinct().count() != plans.size()) {
+            throw new BackendOperationException("Multiple references select one physical PostgreSQL database");
+        }
+
+        var actual = new TreeMap<String, Map<String, ?>>();
+        var desired = new TreeMap<String, Map<String, ?>>();
+        var sql = new ArrayList<BackendPreview.SqlStatement>();
+        var incomplete = new ArrayList<>(preview.incompleteReasons());
+        for (String database : proposedDatabases) {
+            PostgreSqlDatabasePlan value = plans.get(database);
+            if (value == null) throw new BackendOperationException("Missing PostgreSQL preview plan for '" + database + "'");
+            actual.put(database, Map.of(
+                    "owners", value.actualOwners().entrySet().stream()
+                            .sorted(Comparator.comparing(entry -> entry.getKey().toString()))
+                            .map(entry -> Map.of("target", entry.getKey(), "role", entry.getValue())).toList(),
+                    "acl", value.actualAcl().stream().sorted(Comparator.comparing(Object::toString)).toList()));
+            desired.put(database, Map.of(
+                    "owners", value.desiredOwners().stream().sorted(Comparator.comparing(Object::toString)).toList(),
+                    "grants", value.desiredGrants().stream().sorted(Comparator.comparing(Object::toString)).toList()));
+            value.sql().forEach(statement -> sql.add(new BackendPreview.SqlStatement(database, statement)));
+            if (value.incompleteReason() != null) incomplete.add(database + ": " + value.incompleteReason());
+        }
+        return new BackendPreview(
+                Map.of("currentDatabases", List.copyOf(currentDatabases), "databases", actual,
+                        "roleLoginAttributes", preview.roleLoginAttributes()),
+                Map.of("proposedDatabases", List.copyOf(proposedDatabases), "enteredDatabases", List.copyOf(entered),
+                        "releasedDatabases", List.copyOf(released), "databases", desired,
+                        "identities", proposed.identities().stream().sorted(Comparator.comparing(Identity::principal))
+                                .map(PostgreSqlBackend::previewIdentity).toList()),
+                incomplete.isEmpty() ? sql : List.of(), incomplete);
+    }
+
+    private static Map<String, ?> previewIdentity(Identity identity) {
+        var summary = new TreeMap<String, Object>();
+        summary.put("principal", identity.principal());
+        summary.put("ensure", identity.ensure());
+        summary.put("passwordRequested", identity.passwordSource() != null);
+        identity.roleMemberships().ifPresent(memberships -> summary.put("roleMemberships",
+                memberships.stream().sorted(Comparator.comparing(RoleMembership::role)).toList()));
+        return Map.copyOf(summary);
     }
 
     @Override
-    public BackendTransaction prepareTransaction(PactState previousState, PactState desiredState,
-            Set<PactState> recoveryStates) throws BackendException {
-        CompiledPostgreSqlState previous = compileState(previousState);
-        CompiledPostgreSqlState desired = compileState(desiredState);
-        Set<Grant> desiredGrants = desired.grants();
-        Set<Identity> previousIdentities =
-                compileIdentities(previousState);
-        Set<Identity> desiredIdentities =
-                compileIdentities(desiredState);
-        Set<ForeignServerScope> desiredUsages = desired.foreignServerUsages();
-        Set<ForeignServerScope> foreignServerScope = new HashSet<>();
-        addForeignServerScope(foreignServerScope, previous);
-        addForeignServerScope(foreignServerScope, desired);
-        Set<ForeignDataWrapperScope> desiredWrapperUsages = desired.foreignDataWrapperUsages();
-        Set<ForeignDataWrapperScope> wrapperScope = new HashSet<>(previous.foreignDataWrapperUsages());
-        wrapperScope.addAll(desiredWrapperUsages);
-        Set<ForeignDataWrapperScope> recoveryWrapperScope = new HashSet<>();
-        Set<String> managedMembers = desiredIdentities.stream().filter(identity -> identity.roleMemberships().isPresent())
-                .map(Identity::principal).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        Set<Identity> previousMemberships = previousIdentities.stream()
-                .filter(identity -> identity.roleMemberships().isPresent() && managedMembers.contains(identity.principal()))
-                .map(Identity::withoutPassword).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        Set<String> databases = new HashSet<>(
-                GrantCompiler.databases(previousState, id)
-        );
-        databases.addAll(GrantCompiler.databases(desiredState, id));
-        Set<DefaultPrivilegeScope> defaultScopes = new HashSet<>(
-                previous.defaultPrivilegeScopes()
-        );
-        defaultScopes.addAll(desired.defaultPrivilegeScopes());
-        for (PactState recoveryState : recoveryStates) {
-            var recovery = compileState(recoveryState);
-            compileIdentities(recoveryState);
-            databases.addAll(GrantCompiler.databases(recoveryState, id));
-            defaultScopes.addAll(recovery.defaultPrivilegeScopes());
-            addForeignServerScope(foreignServerScope, recovery);
-            recoveryWrapperScope.addAll(recovery.foreignDataWrapperUsages());
-            wrapperScope.addAll(recovery.foreignDataWrapperUsages());
-        }
-        Set<String> scope = Set.copyOf(databases);
-        Set<DefaultPrivilegeScope> transitionDefaultScopes =
-                Set.copyOf(defaultScopes);
-        ForeignServerWriteProgress foreignServerProgress = new ForeignServerWriteProgress();
-        Set<Grant> observedGrants;
+    public BackendTransaction prepareTransaction(PactState previous, PactState desired) throws BackendException {
+        return prepareTransaction(previous, desired, Set.of());
+    }
+
+    @Override
+    public BackendTransaction prepareTransaction(PactState previous, PactState desired, Set<PactState> recovery)
+            throws BackendException {
+        return prepareTransaction(previous, desired, recovery, () -> {});
+    }
+
+    @Override
+    public BackendTransaction prepareTransaction(PactState previous, PactState desired, Set<PactState> recovery,
+            WriteScopeVerifier verifier) throws BackendException {
+        validateIdentities(desired.identities());
+        PostgreSqlPolicy policy;
+        PostgreSqlPolicy compensation;
         try {
-            client.validateReferences(desiredGrants, desired.defaultPrivileges(), desiredIdentities);
-            client.validateOwnerships(desired.ownerships(), desiredIdentities.stream()
-                    .filter(Identity::ensure).map(Identity::principal)
-                    .collect(java.util.stream.Collectors.toUnmodifiableSet()));
-            client.validateForeignServerAccess(desiredUsages, Set.copyOf(foreignServerScope), desiredWrapperUsages,
-                    Set.copyOf(wrapperScope), desiredIdentities, foreignServerProgress);
-            observedGrants = client.getManagedGrants(scope);
-            client.getManagedDefaultPrivileges(
-                    transitionDefaultScopes
-            );
+            policy = PostgreSqlPolicy.compile(desired, id, null);
+            compensation = PostgreSqlPolicy.compile(previous, id, policy.databases().keySet());
+        } catch (IllegalArgumentException e) {
+            throw new ValidationException("Invalid PostgreSQL policy for backend '" + id + "'", e);
         }
-        catch (PostgreSqlClientException e) {
-            throw new BackendOperationException(
-                    "Failed to prepare PostgreSQL grants for backend '"
-                            + id + "'",
-                    e
-            );
+
+        Map<String, PostgreSqlDatabasePlan> prepared = plan(policy, desired.identities());
+        Set<String> physicalScopes = prepared.values().stream().map(PostgreSqlDatabasePlan::physicalScope)
+                .collect(Collectors.toUnmodifiableSet());
+        if (physicalScopes.size() != prepared.size()) {
+            throw new BackendOperationException("Multiple references select one physical PostgreSQL database");
         }
-        log.debug(
-                "Prepared PostgreSQL backend '{}' with {} desired grant(s), "
-                        + "{} actual grant(s), {} database(s), and {} desired identity/identities",
-                id,
-                desiredGrants.size(),
-                observedGrants.size(),
-                scope.size(),
-                desiredIdentities.size()
-        );
-        Set<DefaultPrivilegeOverride> defaultOverrides =
-                desired.defaultPrivilegeOverrides();
-        log.debug("backend={} phase=prepare databases={} desired_grants={} desired_defaults={} desired_ownerships={} cleanup_default_scopes={}",
-                id, scope, desiredGrants, desired.defaultPrivileges(), desired.ownerships(), transitionDefaultScopes);
+
+        Set<String> managedMembers = desired.identities().stream().filter(identity -> identity.roleMemberships().isPresent())
+                .map(Identity::principal).collect(Collectors.toUnmodifiableSet());
+        Set<Identity> previousMemberships = previous.identities().stream()
+                .filter(identity -> identity.roleMemberships().isPresent() && managedMembers.contains(identity.principal()))
+                .map(Identity::withoutPassword).collect(Collectors.toUnmodifiableSet());
+        boolean recovering = !recovery.isEmpty();
+
         return new BackendTransaction() {
+            private final java.util.SequencedSet<String> attempted = new java.util.LinkedHashSet<>();
             private boolean identitiesStarted;
 
             @Override
+            public Set<String> exclusiveWriteScopes() {
+                return physicalScopes;
+            }
+
+            @Override
             public void apply() throws BackendException {
-                try {
-                    client.validateReferences(desiredGrants, desired.defaultPrivileges(), desiredIdentities);
-                    client.validateOwnerships(desired.ownerships(), desiredIdentities.stream()
-                            .filter(Identity::ensure).map(Identity::principal)
-                            .collect(java.util.stream.Collectors.toUnmodifiableSet()));
-                    client.validateForeignServerAccess(desiredUsages, Set.copyOf(foreignServerScope), desiredWrapperUsages,
-                            Set.copyOf(wrapperScope), desiredIdentities, foreignServerProgress);
-                } catch (PostgreSqlClientException e) {
-                    throw new BackendOperationException("Failed to validate PostgreSQL references before writes for backend '"
-                            + id + "'", e);
+                Map<String, PostgreSqlDatabasePlan> fresh = plan(policy, desired.identities());
+                if (fresh.entrySet().stream().anyMatch(entry ->
+                        !entry.getValue().physicalScope().equals(prepared.get(entry.getKey()).physicalScope()))) {
+                    throw new BackendOperationException("Physical PostgreSQL database scope changed after preparation");
                 }
-                desiredIdentities.forEach(identity -> log.debug("backend={} action=reconcile_identity principal={} ensure={} password_update_requested={}",
-                        id, identity.principal(), identity.ensure(), identity.password() != null));
-                log.info(
-                        "Reconciling PostgreSQL backend '{}' ({} identity/identities, "
-                                + "{} grant(s) across {} database(s))",
-                        id,
-                        desiredIdentities.size(),
-                        desiredGrants.size(),
-                        scope.size()
-                );
-                identitiesStarted = true;
-                reconcileIdentities(
-                        previousIdentities,
-                        desiredIdentities
-                );
-                synchronizeForeignServerAccess(foreignServerScope, desiredUsages, wrapperScope,
-                        desiredWrapperUsages, foreignServerProgress, "apply");
-                synchronize(
-                        scope,
-                        desiredGrants,
-                        desired.defaultPrivileges(),
-                        transitionDefaultScopes,
-                        defaultOverrides,
-                        desired.ownerships(),
-                        "apply"
-                );
-                log.info("Reconciled PostgreSQL backend '{}'", id);
+                boolean identitiesChanged = false;
+                if (!desired.identities().isEmpty()) {
+                    try {
+                        identitiesChanged = client.reconcileIdentities(previous.identities(), desired.identities(), () -> {
+                            verifier.verify();
+                            identitiesStarted = true;
+                        });
+                    } catch (PostgreSqlClientException e) {
+                        throw new BackendOperationException("Failed to reconcile PostgreSQL identities for backend '" + id + "'", e);
+                    }
+                }
+                var databases = new TreeSet<>(policy.databases().keySet());
+                boolean unchangedDatabases = databases.isEmpty() || (!recovering
+                        && fresh.values().stream().allMatch(PostgreSqlDatabasePlan::unchanged));
+                if (!identitiesChanged && unchangedDatabases) {
+                    // This batch has no writes. Preserve its compensation scope even when
+                    // the observed policy matched desired before we started.
+                    if (!databases.isEmpty() || !desired.identities().isEmpty()) verifier.verify();
+                    identitiesStarted = !desired.identities().isEmpty();
+                    attempted.addAll(databases);
+                    return;
+                }
+                identitiesStarted = !desired.identities().isEmpty();
+                for (String database : databases) {
+                    verifier.verify();
+                    attempted.add(database);
+                    synchronizeDatabase(database, policy, prepared.get(database).physicalScope(), verifier);
+                }
             }
 
             @Override
             public void rollback() throws BackendException {
-                log.info(
-                        "Rolling back PostgreSQL grants for backend '{}' "
-                                + "({} grant(s) across {} database(s))",
-                        id,
-                        previous.grants().size(),
-                        scope.size()
-                );
-                BackendException membershipFailure = null;
+                BackendException failure = null;
                 if (identitiesStarted && !previousMemberships.isEmpty()) {
                     try {
-                        client.restoreRoleMemberships(previousMemberships);
+                        verifier.verify();
+                        client.restoreRoleMemberships(previousMemberships, verifier);
                     } catch (PostgreSqlClientException e) {
-                        membershipFailure = new BackendOperationException("Failed to roll back PostgreSQL role memberships for backend '"
-                                + id + "'", e);
+                        failure = new BackendOperationException("Failed to restore PostgreSQL memberships for backend '" + id + "'", e);
                     }
                 }
-                var rollbackScope = new HashSet<>(foreignServerProgress.attemptedScopes());
-                addForeignServerScope(rollbackScope, previous);
-                var rollbackWrapperScope = new HashSet<>(previous.foreignDataWrapperUsages());
-                rollbackWrapperScope.addAll(recoveryWrapperScope);
-                rollbackWrapperScope.addAll(foreignServerProgress.attemptedWrapperScopes());
-                try {
-                    synchronizeForeignServerAccess(rollbackScope, previous.foreignServerUsages(), rollbackWrapperScope,
-                            previous.foreignDataWrapperUsages(), foreignServerProgress, "rollback");
-                } catch (BackendException foreignFailure) {
-                    if (membershipFailure == null) membershipFailure = foreignFailure;
-                    else membershipFailure.addSuppressed(foreignFailure);
+                for (String database : attempted.reversed()) {
+                    try {
+                        synchronizeDatabase(database, compensation, prepared.get(database).physicalScope(), verifier);
+                    } catch (BackendException e) {
+                        if (failure == null) failure = e;
+                        else failure.addSuppressed(e);
+                    }
                 }
-                try {
-                    synchronize(scope, previous.grants(), previous.defaultPrivileges(), transitionDefaultScopes,
-                            previous.defaultPrivilegeOverrides(), previous.ownerships(), "rollback");
-                } catch (BackendException grantFailure) {
-                    if (membershipFailure == null) membershipFailure = grantFailure;
-                    else membershipFailure.addSuppressed(grantFailure);
-                }
-                if (membershipFailure != null) throw membershipFailure;
-                log.info("Rolled back PostgreSQL grants for backend '{}'", id);
+                if (failure != null) throw failure;
             }
         };
     }
 
-    private static void addForeignServerScope(Set<ForeignServerScope> scope, CompiledPostgreSqlState state) {
-        scope.addAll(state.foreignServerScope());
-    }
-
-    private void synchronizeForeignServerAccess(Set<ForeignServerScope> scope,
-            Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
-            Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress, String operation)
+    private Map<String, PostgreSqlDatabasePlan> plan(PostgreSqlPolicy policy, Set<Identity> identities)
             throws BackendException {
         try {
-            client.synchronizeForeignServerAccess(scope, usages, wrapperScope, wrapperUsages, progress);
-        } catch (PostgreSqlClientException e) {
-            throw new BackendOperationException("Failed to " + operation
-                    + " PostgreSQL foreign-server access for backend '" + id + "'", e);
-        }
-    }
-
-    private Set<Identity> compileIdentities(PactState state)
-            throws ValidationException {
-        for (Identity identity : state.identities()) {
-            if (!id.equals(identity.backendId())) {
-                throw new ValidationException(
-                        "Identity backend '" + identity.backendId()
-                                + "' does not match PostgreSQL backend '"
-                                + id + "'"
-                );
+            var plans = Map.copyOf(client.planPolicy(policy, identities));
+            if (!plans.keySet().equals(policy.databases().keySet())) {
+                throw new BackendOperationException("Incomplete PostgreSQL database plan for backend '" + id + "'");
             }
-        }
-        return state.identities();
-    }
-
-    private void reconcileIdentities(
-            Set<Identity> previous,
-            Set<Identity> desired
-    ) throws BackendException {
-        try {
-            client.reconcileIdentities(previous, desired);
-        }
-        catch (PostgreSqlClientException e) {
-            throw new BackendOperationException(
-                    "Failed to reconcile PostgreSQL identities for backend '"
-                            + id + "'",
-                    e
-            );
+            return plans;
+        } catch (PostgreSqlClientException e) {
+            throw planningException(e);
         }
     }
 
-    private CompiledPostgreSqlState compileState(PactState state)
-            throws ValidationException {
-        try {
-            return GrantCompiler.compileState(state, id);
+    private BackendException planningException(PostgreSqlClientException cause) {
+        if (cause instanceof PostgreSqlDatabaseDependencyException database) {
+            var failure = new BackendDependencyException(new Resource(id, Map.of("database", database.database())),
+                    database.getMessage());
+            failure.initCause(database);
+            return failure;
         }
-        catch (IllegalArgumentException e) {
-            throw new ValidationException(
-                    "Invalid PostgreSQL access configuration for backend '"
-                            + id + "'",
-                    e
-            );
-        }
+        return new BackendOperationException("Failed to plan PostgreSQL policy for backend '" + id + "'", cause);
     }
 
-    private void synchronize(
-            Set<String> databases,
-            Set<Grant> desired,
-            Set<DefaultPrivilegeGrant> defaults,
-            Set<DefaultPrivilegeScope> defaultScopes,
-            Set<DefaultPrivilegeOverride> overrides,
-            Set<Ownership> ownerships,
-            String operation
-    ) throws BackendException {
-        log.debug("backend={} phase={} databases={} target_grants={} target_defaults={} target_ownerships={}",
-                id, operation, databases, desired, defaults, ownerships);
+    private void synchronizeDatabase(String database, PostgreSqlPolicy policy, String physicalScope, WriteScopeVerifier verifier)
+            throws BackendException {
         try {
-            client.synchronize(
-                    databases, desired, defaults, defaultScopes, overrides, ownerships
-            );
-        }
-        catch (PostgreSqlClientException e) {
-            throw new BackendOperationException(
-                    "Failed to " + operation
-                            + " PostgreSQL grants for backend '"
-                            + id + "'",
-                    e
-            );
+            client.synchronizePolicyDatabase(database, policy.databases().getOrDefault(database, java.util.List.of()),
+                    physicalScope, verifier);
+        } catch (PostgreSqlClientException e) {
+            throw new BackendOperationException("Failed to reconcile PostgreSQL policy in database '" + database + "'", e);
         }
     }
 }

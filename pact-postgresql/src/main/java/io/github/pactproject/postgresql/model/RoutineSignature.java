@@ -35,7 +35,7 @@ public record RoutineSignature(String name, String arguments) {
         return name + "(" + arguments + ")";
     }
 
-    private static int openingParenthesis(String value) {
+    public static int openingParenthesis(String value) {
         boolean quoted = false;
         for (int i = 0; i < value.length(); i++) {
             char current = value.charAt(i);
@@ -60,7 +60,7 @@ public record RoutineSignature(String name, String arguments) {
         return -1;
     }
 
-    private static String parseIdentifier(String value) {
+    public static String parseIdentifier(String value) {
         if (value.startsWith("\"") && value.endsWith("\"")
                 && value.length() >= 2) {
             StringBuilder result = new StringBuilder();

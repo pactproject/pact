@@ -10,12 +10,14 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeType;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.postgresql.model.Grant;
+import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.Ownership;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.RoutineSignature;
 import io.github.pactproject.postgresql.model.Privilege;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -407,14 +409,40 @@ class GrantCompilerTest {
                 Map.of("database", "a", "schema", "s", "function", "add"),
                 none
         ));
-        assertInvalid(access("alice", Map.of("database", "*"), none));
-        assertInvalid(access(
-                "alice",
-                Map.of("database", "a", "schema", "*", "table", "*"),
-                Map.of("table", Set.of("SELECT"))
-        ));
         assertInvalid(access(
                 "alice", Map.of("database", "a", "bucket", "b"), none));
+    }
+
+    @Test
+    void vNextUsesExactDatabaseNamesAndAcceptsSchemaAndTablePatterns() {
+        var access = access("alice", Map.of("database", "*", "schema", "app_*", "table", "orders_?"),
+                Map.of("table", Set.of("SELECT")));
+        var policy = PostgreSqlPolicy.compile(new PactState(Set.of(access)), access.resource().backendId(), null);
+        assertEquals(Set.of("*"), policy.databases().keySet());
+        var rule = policy.databases().get("*").getFirst();
+        assertTrue(rule.selectors().get(io.github.pactproject.postgresql.model.GrantLevel.SCHEMA)
+                .name().matches("app_reporting"));
+        assertTrue(rule.selectors().get(io.github.pactproject.postgresql.model.GrantLevel.TABLE)
+                .name().matches("orders_1"));
+    }
+
+    @Test
+    void vNextValidatesDenyPermissionsLikePermissions() {
+        var target = new Resource("postgres", Map.of("database", "analytics", "schema", "app", "table", "orders"));
+        var deny = new Access("alice", target, Map.of("denyPermissions", permissions(Map.of("table", Set.of("SELECT")))));
+        var rule = PostgreSqlPolicy.compile(new PactState(Set.of(deny)), "postgres", null)
+                .databases().get("analytics").getFirst();
+        assertTrue(rule.permissions().isEmpty());
+        assertEquals(Map.of(GrantLevel.TABLE, Set.of(Privilege.SELECT)), rule.denyPermissions());
+        for (Value invalid : List.of(
+                Value.string("SELECT"),
+                Value.object(Map.of("table", Value.string("SELECT"))),
+                permissions(Map.of("table", Set.of("CONNECT"))),
+                permissions(Map.of("column", Set.of("SELECT"))))) {
+            var invalidDeny = new Access("alice", target, Map.of("denyPermissions", invalid));
+            assertThrows(IllegalArgumentException.class,
+                    () -> PostgreSqlPolicy.compile(new PactState(Set.of(invalidDeny)), "postgres", null));
+        }
     }
 
     @Test

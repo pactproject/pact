@@ -8,10 +8,43 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
 import io.github.pactproject.postgresql.model.ForeignServerScope;
 import io.github.pactproject.api.Identity;
+import io.github.pactproject.api.WriteScopeVerifier;
+import io.github.pactproject.api.exception.BackendException;
+import io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan;
+import io.github.pactproject.postgresql.compile.PostgreSqlPolicy;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 public interface PostgreSqlClient {
+    default java.util.Map<String, io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan> planPolicy(
+            io.github.pactproject.postgresql.compile.PostgreSqlPolicy policy, Set<Identity> identities)
+            throws PostgreSqlClientException {
+        throw new PostgreSqlClientException("PostgreSQL client does not support policy planning");
+    }
+
+    record PolicyPreview(Map<String, PostgreSqlDatabasePlan> databases,
+            Map<String, Boolean> roleLoginAttributes, List<String> incompleteReasons) {
+        public PolicyPreview {
+            databases = Map.copyOf(databases);
+            roleLoginAttributes = Map.copyOf(roleLoginAttributes);
+            incompleteReasons = List.copyOf(incompleteReasons);
+        }
+    }
+
+    default PolicyPreview previewPolicy(PostgreSqlPolicy policy, Set<Identity> previous, Set<Identity> identities)
+            throws PostgreSqlClientException {
+        return new PolicyPreview(planPolicy(policy, identities), Map.of(), identities.isEmpty() ? List.of()
+                : List.of("The PostgreSQL client did not verify identity or role membership effects"));
+    }
+
+    default void synchronizePolicyDatabase(String database,
+            java.util.List<io.github.pactproject.postgresql.compile.PostgreSqlPolicy.Rule> rules,
+            String physicalScope, io.github.pactproject.api.WriteScopeVerifier verifier)
+            throws PostgreSqlClientException, io.github.pactproject.api.exception.BackendException {
+        throw new PostgreSqlClientException("PostgreSQL client does not support policy synchronization");
+    }
     /** Read-only validation before any identities or permissions are written. */
     default void validateReferences(Set<Grant> grants, Set<DefaultPrivilegeGrant> defaults,
             Set<Identity> identities) throws PostgreSqlClientException {
@@ -70,11 +103,24 @@ public interface PostgreSqlClient {
             Set<Identity> desired
     ) throws PostgreSqlClientException;
 
+    /** Returns true when identity writes ran or the client cannot prove otherwise. */
+    default boolean reconcileIdentities(Set<Identity> previous, Set<Identity> desired, WriteScopeVerifier verifier)
+            throws PostgreSqlClientException, BackendException {
+        verifier.verify();
+        reconcileIdentities(previous, desired);
+        return true;
+    }
+
     /** Reapply explicit cluster memberships without changing accounts or passwords. */
     default void restoreRoleMemberships(Set<Identity> identities) throws PostgreSqlClientException {
         if (!identities.isEmpty()) {
             throw new PostgreSqlClientException("PostgreSQL client does not support role membership restoration");
         }
+    }
+
+    default void restoreRoleMemberships(Set<Identity> identities, WriteScopeVerifier verifier)
+            throws PostgreSqlClientException, BackendException {
+        restoreRoleMemberships(identities);
     }
 
     void synchronize(

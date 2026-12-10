@@ -1,7 +1,9 @@
 package io.github.pactproject.postgresql.client;
 
+import io.github.pactproject.api.Identity;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.GrantTarget;
+import io.github.pactproject.postgresql.model.Ownership;
 import io.github.pactproject.postgresql.model.RoutineSignature;
 import io.github.pactproject.postgresql.model.Privilege;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
@@ -9,10 +11,117 @@ import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeType;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JdbcPostgreSqlClientTest {
+    @Test
+    void policyPreviewCanRuleOutPasswordRotationOnlyWithAKnownMatchingAppliedVersion() {
+        var unresolved = new Identity("db", "member", true, "source", null, null);
+        var applied = unresolved.withPasswordVersion("namespace/source#password", "1");
+        assertFalse(JdbcPostgreSqlClient.maySetPassword(applied, applied));
+        assertFalse(JdbcPostgreSqlClient.maySetPassword(applied, new Identity("db", "member", true, null, null, null)));
+        assertTrue(JdbcPostgreSqlClient.maySetPassword(null, applied));
+        assertTrue(JdbcPostgreSqlClient.maySetPassword(unresolved, unresolved));
+        assertTrue(JdbcPostgreSqlClient.maySetPassword(applied, applied.withPasswordVersion("namespace/other#password", "1")));
+        assertTrue(JdbcPostgreSqlClient.maySetPassword(applied, applied.withPasswordVersion("namespace/source#password", "2")));
+    }
+
+    @Test
+    void policySqlChangesOwnershipBeforeRevokingAndAddingAcl() throws Exception {
+        GrantTarget database = new GrantTarget("analytics", null, null, null);
+        Grant obsolete = new Grant(database, "PUBLIC", Privilege.CONNECT);
+        Grant retained = new Grant(database, "reader", Privilege.CONNECT);
+        Grant missing = new Grant(database, "writer", Privilege.CREATE);
+        String ownerSql = JdbcOwnership.statement(new Ownership(database, "new_owner"));
+        var plan = JdbcPolicySql.planAcl(null, Set.of(retained, missing),
+                Set.of(new AclGrant(obsolete, "old_owner", false, true, false),
+                        new AclGrant(retained, "old_owner", true, true, false)),
+                Map.of(database, "new_owner"), List.of(ownerSql));
+
+        assertEquals(List.of("SET LOCAL search_path TO pg_catalog",
+                "ALTER DATABASE \"analytics\" OWNER TO \"new_owner\"",
+                "SET LOCAL ROLE \"new_owner\"",
+                "REVOKE CONNECT ON DATABASE \"analytics\" FROM PUBLIC CASCADE",
+                "SET LOCAL ROLE NONE",
+                "SET LOCAL ROLE \"new_owner\"",
+                "REVOKE GRANT OPTION FOR CONNECT ON DATABASE \"analytics\" FROM \"reader\" CASCADE",
+                "SET LOCAL ROLE NONE",
+                "GRANT CREATE ON DATABASE \"analytics\" TO \"writer\""), plan.statements());
+        assertEquals(Set.of(retained), plan.grantsAfterRevocations());
+        assertEquals(List.of(), JdbcPolicySql.planAcl(null, Set.of(retained),
+                Set.of(new AclGrant(retained, "new_owner", false, true, false)),
+                Map.of(), List.of()).statements());
+    }
+
+    @Test
+    void emptyCompletePolicyPlanIsTheNoOpProofAndGrantOptionDriftIsNotEmpty() throws Exception {
+        GrantTarget database = new GrantTarget("analytics", null, null, null);
+        Grant desired = new Grant(database, "reader", Privilege.CONNECT);
+        var exact = JdbcPolicySql.planAcl(null, Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", false, true, false)), Map.of(), List.of());
+
+        assertEquals(List.of(), exact.statements());
+        assertEquals(null, exact.incompleteReason());
+        assertTrue(JdbcPolicySql.aclMatches(Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", false, true, false))));
+        assertFalse(JdbcPolicySql.aclMatches(Set.of(desired), Set.of()));
+
+        var extraGrantOption = JdbcPolicySql.planAcl(null, Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", true, true, false)), Map.of(), List.of());
+        assertFalse(extraGrantOption.statements().isEmpty());
+        assertFalse(JdbcPolicySql.aclMatches(Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", true, true, false))));
+        assertEquals(List.of("SET LOCAL search_path TO pg_catalog",
+                "SET LOCAL ROLE \"owner\"",
+                "REVOKE GRANT OPTION FOR CONNECT ON DATABASE \"analytics\" FROM \"reader\" CASCADE",
+                "SET LOCAL ROLE NONE"), extraGrantOption.statements());
+    }
+
+    @Test
+    void implicitOwnerAclLookupCoversTableAndColumnGrantsAcrossGrantors() {
+        GrantTarget table = new GrantTarget("analytics", "sales", "orders", null);
+        GrantTarget column = new GrantTarget("analytics", "sales", "orders", "email");
+        GrantTarget anotherTable = new GrantTarget("analytics", "sales", "invoices", null);
+        Grant tableSelect = new Grant(table, "table_owner", Privilege.SELECT);
+        Grant columnUpdate = new Grant(column, "table_owner", Privilege.UPDATE);
+        Grant otherOwner = new Grant(anotherTable, "other_owner", Privilege.SELECT);
+        Set<AclGrant> actual = Set.of(
+                new AclGrant(new Grant(table, "table_owner", Privilege.SELECT), "table_owner", false, true, true),
+                new AclGrant(new Grant(table, "table_owner", Privilege.UPDATE), "delegate_a", false, false, true),
+                new AclGrant(new Grant(table, "table_owner", Privilege.DELETE), "delegate_b", false, false, true),
+                new AclGrant(new Grant(anotherTable, "other_owner", Privilege.SELECT), "other_owner", false, true, true));
+
+        assertEquals(Set.of(tableSelect, columnUpdate, otherOwner),
+                JdbcPostgreSqlClient.authoritativeGrants(actual, Set.of(tableSelect, columnUpdate, otherOwner)));
+    }
+
+    @Test
+    void policySqlDoesNotReportAPartialPlanForDelegatedRevocation() throws Exception {
+        GrantTarget database = new GrantTarget("analytics", null, null, null);
+        Grant parent = new Grant(database, "reader", Privilege.CONNECT);
+        Grant downstream = new Grant(database, "reader2", Privilege.CONNECT);
+        var plan = JdbcPolicySql.planAcl(null, Set.of(downstream),
+                Set.of(new AclGrant(parent, "owner", true, true, false),
+                        new AclGrant(downstream, "reader", false, false, false)), Map.of(), List.of());
+
+        assertNotNull(plan.incompleteReason());
+        assertEquals(List.of(), plan.statements());
+        assertFalse(JdbcPolicySql.aclMatches(Set.of(parent),
+                Set.of(new AclGrant(parent, "owner", false, true, false),
+                        new AclGrant(downstream, "reader", false, false, false))));
+        assertFalse(JdbcPolicySql.aclMatches(Set.of(downstream),
+                Set.of(new AclGrant(parent, "owner", true, true, false),
+                        new AclGrant(downstream, "reader", false, false, false))));
+    }
+
     @Test
     void replacesDatabaseInJdbcUrl() {
         assertEquals(

@@ -4,7 +4,9 @@ import io.github.pactproject.api.Identity;
 import io.github.pactproject.postgresql.model.*;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 /** Exact, read-only references; no grants, passwords or accounts are changed here. */
@@ -12,8 +14,14 @@ final class JdbcReferences {
     private JdbcReferences() { }
 
     static void identities(Connection connection, Set<Identity> identities) throws SQLException {
-        for (Identity identity : identities) {
-            if (identity.passwordSource() != null && identity.password() == null) {
+        identityLogins(connection, identities, false);
+    }
+
+    static Map<String, Boolean> identityLogins(Connection connection, Set<Identity> identities, boolean preview)
+            throws SQLException {
+        Map<String, Boolean> logins = new HashMap<>();
+        for (Identity identity : identities.stream().sorted(java.util.Comparator.comparing(Identity::principal)).toList()) {
+            if (!preview && identity.passwordSource() != null && identity.password() == null) {
                 throw new SQLException("Password Secret was not resolved for PostgreSQL role '" + identity.principal() + "'");
             }
             try (var query = connection.prepareStatement("SELECT oid, rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = ?")) {
@@ -27,13 +35,15 @@ final class JdbcReferences {
                     if (rows.wasNull() || oid <= 0) throw new SQLException("Malformed PostgreSQL role identity");
                     boolean login = rows.getBoolean(2);
                     if (rows.wasNull()) throw new SQLException("Malformed PostgreSQL role LOGIN attribute");
-                    if (identity.password() != null && !login) {
+                    if (identity.passwordSource() != null && !login) {
                         throw new SQLException("PostgreSQL role must have LOGIN before setting a password: " + identity.principal());
                     }
                     if (rows.next()) throw new SQLException("Ambiguous PostgreSQL role: " + identity.principal());
+                    logins.put(identity.principal(), login);
                 }
             }
         }
+        return Map.copyOf(logins);
     }
 
     static void grants(Connection connection, String database, Set<Grant> grants,
@@ -56,10 +66,38 @@ final class JdbcReferences {
         for (String creator : creators) role(connection, creator, ensuredRoles);
     }
 
-    private static void role(Connection connection, String role, Set<String> ensured) throws SQLException {
+    static void role(Connection connection, String role, Set<String> ensured) throws SQLException {
         if (ensured.contains(role)) return;
         requireOne(connection, "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = ?",
                 "role '" + role + "'", role);
+    }
+
+    static void requireRoles(Connection connection, Set<String> referenced, Set<String> ensured) throws SQLException {
+        var required = new java.util.TreeSet<>(referenced);
+        required.removeAll(ensured);
+        if (required.isEmpty()) return;
+
+        Set<String> found = new HashSet<>();
+        var names = connection.createArrayOf("text", required.toArray(String[]::new));
+        try (var query = connection.prepareStatement("""
+                SELECT oid, rolname FROM pg_catalog.pg_roles
+                WHERE rolname::text COLLATE pg_catalog."C" = ANY (?)
+                """)) {
+            query.setArray(1, names);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String role = JdbcPolicyCatalog.required(rows, 2);
+                    if (!required.contains(role)) throw new SQLException("Unexpected PostgreSQL role: " + role);
+                    JdbcPolicyCatalog.oid(rows, 1);
+                    if (!found.add(role)) throw new SQLException("Ambiguous PostgreSQL role: " + role);
+                }
+            }
+        } finally {
+            names.free();
+        }
+        for (String role : required) {
+            if (!found.contains(role)) throw new SQLException("PostgreSQL reference does not exist: role '" + role + "'");
+        }
     }
 
     private static void target(Connection connection, GrantTarget target) throws SQLException {
@@ -78,6 +116,8 @@ final class JdbcReferences {
                             + "JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE n.nspname=? AND c.relname=? "
                             + "AND c.relkind IN ('r','p','v','m','f') AND a.attname=? AND a.attnum>0 AND NOT a.attisdropped",
                     target.toString(), target.schema(), target.table(), target.column());
+            case FOREIGN_DATA_WRAPPER -> requireOne(connection, "SELECT oid FROM pg_catalog.pg_foreign_data_wrapper WHERE fdwname=?", target.toString(), target.foreignDataWrapper());
+            case FOREIGN_SERVER -> requireOne(connection, "SELECT oid FROM pg_catalog.pg_foreign_server WHERE srvname=?", target.toString(), target.foreignServer());
             case FUNCTION, PROCEDURE -> {
                 RoutineSignature signature = target.level() == GrantLevel.FUNCTION ? target.function() : target.procedure();
                 String reference = JdbcPostgreSqlClient.quoteIdentifier(target.schema()) + "."

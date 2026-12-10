@@ -11,7 +11,9 @@ public record GrantTarget(
         String column,
         String sequence,
         RoutineSignature function,
-        RoutineSignature procedure
+        RoutineSignature procedure,
+        String foreignDataWrapper,
+        String foreignServer
 ) {
     public GrantTarget(
             String database,
@@ -41,6 +43,11 @@ public record GrantTarget(
             RoutineSignature function
     ) {
         this(database, schema, table, column, sequence, function, null);
+    }
+
+    public GrantTarget(String database, String schema, String table, String column, String sequence,
+            RoutineSignature function, RoutineSignature procedure) {
+        this(database, schema, table, column, sequence, function, procedure, null, null);
     }
 
     public GrantTarget {
@@ -76,6 +83,8 @@ public record GrantTarget(
      * contain only one object branch, although a resource may name both.
      */
     public GrantLevel level() {
+        if (foreignDataWrapper != null) return GrantLevel.FOREIGN_DATA_WRAPPER;
+        if (foreignServer != null) return GrantLevel.FOREIGN_SERVER;
         if (column != null) {
             return GrantLevel.COLUMN;
         }
@@ -106,6 +115,8 @@ public record GrantTarget(
             case SEQUENCE -> sequence != null;
             case FUNCTION -> function != null;
             case PROCEDURE -> procedure != null;
+            case FOREIGN_DATA_WRAPPER -> foreignDataWrapper != null;
+            case FOREIGN_SERVER -> foreignServer != null;
         };
     }
 
@@ -124,7 +135,9 @@ public record GrantTarget(
                 GrantLevel.COLUMN.isAncestorOf(level) ? column : null,
                 GrantLevel.SEQUENCE.isAncestorOf(level) ? sequence : null,
                 GrantLevel.FUNCTION.isAncestorOf(level) ? function : null,
-                GrantLevel.PROCEDURE.isAncestorOf(level) ? procedure : null
+                GrantLevel.PROCEDURE.isAncestorOf(level) ? procedure : null,
+                level == GrantLevel.FOREIGN_DATA_WRAPPER ? foreignDataWrapper : null,
+                level == GrantLevel.FOREIGN_SERVER ? foreignServer : null
         );
     }
 
@@ -132,12 +145,6 @@ public record GrantTarget(
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException(
                     "PostgreSQL " + field + " target must not be blank"
-            );
-        }
-        if ("*".equals(value)) {
-            throw new IllegalArgumentException(
-                    "PostgreSQL wildcard targets are not supported; use "
-                            + "defaultPrivileges for schema-wide access"
             );
         }
     }

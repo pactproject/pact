@@ -16,7 +16,6 @@ public record PostgreSqlConfig(
                     "jdbc-url",
                     "username",
                     "password",
-                    "reconciliation-mode",
                     "role-membership-allowlist"
             );
 
@@ -76,16 +75,10 @@ public record PostgreSqlConfig(
                 config.get("jdbc-url"),
                 config.get("username"),
                 config.get("password"),
-                parseMode(config.get("reconciliation-mode")),
+                PostgreSqlReconciliationMode.AUTHORITATIVE,
                 Optional.ofNullable(config.get("role-membership-allowlist"))
                         .map(value -> Set.copyOf(value.lines().toList()))
         );
-    }
-
-    private static PostgreSqlReconciliationMode parseMode(String value) {
-        return value == null || value.isBlank()
-                ? PostgreSqlReconciliationMode.AUTHORITATIVE
-                : PostgreSqlReconciliationMode.parse(value);
     }
 
     private static void requireValue(String value, String key) {

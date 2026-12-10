@@ -106,7 +106,7 @@ final class JdbcOwnership {
                     + "JOIN pg_catalog.pg_roles r ON r.oid = p.proowner "
                     + "WHERE p.oid = pg_catalog.to_regprocedure(?) AND "
                     + (level == GrantLevel.FUNCTION ? "p.prokind IN ('f', 'w')" : "p.prokind = 'p'");
-            case COLUMN -> throw new SQLException("PostgreSQL columns cannot have a separate owner");
+            case COLUMN, FOREIGN_SERVER, FOREIGN_DATA_WRAPPER -> throw new SQLException("PostgreSQL columns cannot have a separate owner");
         };
         try (PreparedStatement query = connection.prepareStatement(sql)) {
             switch (level) {
@@ -185,7 +185,7 @@ final class JdbcOwnership {
             case SEQUENCE -> "SEQUENCE " + quoteIdentifier(target.schema()) + "." + quoteIdentifier(target.sequence());
             case FUNCTION -> "FUNCTION " + routineReference(target);
             case PROCEDURE -> "PROCEDURE " + routineReference(target);
-            case COLUMN -> throw new IllegalArgumentException("PostgreSQL columns cannot have a separate owner");
+            case COLUMN, FOREIGN_SERVER, FOREIGN_DATA_WRAPPER -> throw new IllegalArgumentException("PostgreSQL columns cannot have a separate owner");
         };
         return "ALTER " + subject + " OWNER TO " + quoteIdentifier(ownership.role());
     }
@@ -215,7 +215,7 @@ final class JdbcOwnership {
             case TABLE -> 2;
             case FUNCTION, PROCEDURE -> 3;
             case SEQUENCE -> 4;
-            case COLUMN -> 5;
+            case COLUMN, FOREIGN_SERVER, FOREIGN_DATA_WRAPPER -> 5;
         };
     }
 

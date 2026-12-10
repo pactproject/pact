@@ -9,7 +9,7 @@ public enum GrantLevel {
     COLUMN("column", TABLE),
     SEQUENCE("sequence", SCHEMA),
     FUNCTION("function", SCHEMA),
-    PROCEDURE("procedure", SCHEMA);
+    PROCEDURE("procedure", SCHEMA), FOREIGN_DATA_WRAPPER("foreignDataWrapper", DATABASE), FOREIGN_SERVER("foreignServer", DATABASE);
 
     private final String key;
     private final GrantLevel parent;

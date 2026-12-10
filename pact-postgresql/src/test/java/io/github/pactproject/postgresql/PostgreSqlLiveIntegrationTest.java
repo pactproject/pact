@@ -265,6 +265,67 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
+    void deniesSubtractAcrossDataAccessSpecsAndPreviewMatchesLiveAcl() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String database = "pact_deny_" + suffix, role = "pact_deny_role_" + suffix;
+        createDatabase(config, database);
+        try {
+            createFixture(config, database, SCHEMA);
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                statement.execute("CREATE ROLE " + quoteIdentifier(role));
+            }
+            String sibling = TABLE + "_other";
+            try (var connection = databaseConnection(config, database, config.username(), config.password());
+                 var statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE " + quoteIdentifier(SCHEMA) + "." + quoteIdentifier(sibling)
+                        + " (" + quoteIdentifier(COLUMN) + " text)");
+            }
+            var table = Map.of("database", database, "schema", SCHEMA, "table", TABLE);
+            var allow = grantSpec(role, Map.of("database", database, "schema", SCHEMA, "table", TABLE + "*"),
+                    "permissions", Map.of("database", List.of("CONNECT"), "schema", List.of("USAGE"),
+                            "table", List.of("SELECT", "INSERT")));
+            var deny = grantSpec(role, table, "denyPermissions", Map.of("table", List.of("SELECT")));
+            var exactAllow = grantSpec(role, table, "permissions", Map.of("table", List.of("SELECT")));
+            var columnDeny = grantSpec(role,
+                    Map.of("database", database, "schema", SCHEMA, "table", TABLE, "column", COLUMN),
+                    "denyPermissions", Map.of("column", List.of("SELECT")));
+            var compiler = new DataAccessCompiler();
+            var withoutTableDenial = compiler.compile(List.of(allow, exactAllow, columnDeny));
+            var withTableDenial = compiler.compile(List.of(deny, columnDeny, allow, exactAllow));
+            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            try (var core = new PactCore(List.of(backend))) {
+                core.apply(withoutTableDenial);
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+                var preview = backend.preview(withoutTableDenial, withTableDenial);
+                assertTrue(preview.incompleteReasons().isEmpty(), preview.incompleteReasons().toString());
+                var aclStatements = preview.sql().stream()
+                        .filter(sql -> sql.statement().startsWith("GRANT ") || sql.statement().startsWith("REVOKE "))
+                        .toList();
+                assertEquals(1, aclStatements.size());
+                assertEquals(database, aclStatements.getFirst().database());
+                assertTrue(aclStatements.getFirst().statement().startsWith("REVOKE SELECT"));
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+
+                core.apply(withTableDenial);
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", false);
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "INSERT", true);
+                assertTablePrivilege(config, database, role, SCHEMA, sibling, "SELECT", true);
+                assertTrue(backend.preview(withTableDenial, withTableDenial).sql().isEmpty());
+
+                core.apply(withoutTableDenial);
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+            }
+        } finally { dropDatabaseAndRole(config, database, role); }
+    }
+
+    private static Map<String, ?> grantSpec(String role, Map<String, String> target, String field,
+            Map<String, List<String>> privileges) {
+        return Map.of("resources", List.of(Map.of(BACKEND_ID, target,
+                "access", List.of(Map.of("users", List.of(role), field, privileges)))));
+    }
+
+    @Test
     void recreatedTableHasNewOidAndNameBoundGrantsRepairOnlyWhenReconciled() throws Exception {
         var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
@@ -296,13 +357,15 @@ class PostgreSqlLiveIntegrationTest {
             restarted.apply(desired);
             assertTrue(lifecycleCanSelect(config, database, role));
             restarted.apply(PactState.empty());
+            assertTrue(lifecycleCanSelect(config, database, role), "Releasing the final scope preserves committed ACLs");
+            restarted.apply(emptyPolicy(database));
             assertFalse(lifecycleCanSelect(config, database, role));
         } finally { dropDatabaseAndRole(config, database, role); }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"database", "schema", "table", "column", "sequence", "function", "procedure"})
-    void removedTargetAfterPrepareFailsBeforeEnsuringAnyIdentity(String level) throws Exception {
+    void catalogChangesAfterPrepareDistinguishMissingDatabaseFromUnmatchedObjects(String level) throws Exception {
         var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String database = "pact_b12_" + suffix, role = "pact_b12_role_" + suffix;
@@ -347,16 +410,55 @@ class PostgreSqlLiveIntegrationTest {
                     default -> throw new AssertionError(level);
                 });
             }
-            assertThrows(BackendOperationException.class, pending::apply);
+            if (level.equals("database")) {
+                assertThrows(io.github.pactproject.api.exception.BackendDependencyException.class, pending::apply);
+                assertThrows(io.github.pactproject.api.exception.BackendDependencyException.class,
+                        () -> backend.prepareTransaction(PactState.empty(), desired));
+            } else {
+                pending.apply();
+                assertTrue(new JdbcPostgreSqlClient(config).getManagedGrants(Set.of(database)).isEmpty(),
+                        "An unmatched selector contributes no grants while keeping full authoritative scope");
+            }
             try (var connection = adminConnection(config);
                  var query = connection.prepareStatement("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?")) {
                 query.setString(1, role);
                 try (var rows = query.executeQuery()) {
-                    assertFalse(rows.next(), "Missing desired target must be detected before identity creation commits");
+                    assertEquals(!level.equals("database"), rows.next());
                 }
             }
-            assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
         } finally { dropDatabaseAndRole(config, database, role); }
+    }
+
+    @Test
+    void batchedCatalogLookupsResolveExactMixedCaseDatabaseAndRoleNames() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String first = "PACT\"Batch_" + suffix;
+        String second = first.toLowerCase(java.util.Locale.ROOT);
+        String role = "PACT\"Reader_" + suffix;
+        String otherRole = role.toLowerCase(java.util.Locale.ROOT);
+        createDatabase(config, first);
+        try {
+            createDatabase(config, second);
+            createFixture(config, first, SCHEMA);
+            createFixture(config, second, SCHEMA);
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                statement.execute("CREATE ROLE " + quoteIdentifier(role));
+                statement.execute("CREATE ROLE " + quoteIdentifier(otherRole));
+            }
+            var accesses = new java.util.HashSet<>(lifecycleState(first, role).accesses());
+            accesses.addAll(lifecycleState(first, otherRole).accesses());
+            accesses.addAll(lifecycleState(second, otherRole).accesses());
+            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            backend.apply(new PactState(accesses));
+            assertTrue(lifecycleCanSelect(config, first, role));
+            assertTrue(lifecycleCanSelect(config, first, otherRole));
+            assertFalse(lifecycleCanSelect(config, second, role));
+            assertTrue(lifecycleCanSelect(config, second, otherRole));
+        } finally {
+            try { dropDatabaseAndRole(config, first); }
+            finally { dropDatabaseAndRole(config, second, role, otherRole); }
+        }
     }
 
     @Test
@@ -380,7 +482,7 @@ class PostgreSqlLiveIntegrationTest {
             try (var connection = adminConnection(config); var statement = connection.createStatement()) {
                 statement.execute("DROP DATABASE " + quoteIdentifier(gone));
             }
-            backend.prepareTransaction(previous, PactState.empty(), Set.of(previous)).apply();
+            backend.prepareTransaction(previous, emptyPolicy(remaining), Set.of(previous)).apply();
             assertFalse(lifecycleCanSelect(config, remaining, role));
         } finally {
             dropDatabaseAndRole(config, gone);
@@ -422,7 +524,7 @@ class PostgreSqlLiveIntegrationTest {
                  var rows = statement.executeQuery("SELECT * FROM " + quoteIdentifier(SCHEMA) + "." + quoteIdentifier(TABLE))) {
                 assertFalse(rows.next());
             }
-            backend.prepareTransaction(desired, PactState.empty()).apply();
+            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
             assertFalse(lifecycleCanSelect(config, database, role));
         } finally { dropDatabaseAndRole(config, database, role); }
     }
@@ -475,9 +577,22 @@ class PostgreSqlLiveIntegrationTest {
         var armed = new java.util.concurrent.atomic.AtomicBoolean();
         // Fault injection is outside JDBC: the first database really commits before failure.
         var faulting = new io.github.pactproject.postgresql.api.PostgreSqlClient() {
-            public void validateReferences(Set<Grant> grants, Set<DefaultPrivilegeGrant> defaults, Set<Identity> identities)
+            @Override
+            public Map<String, io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan> planPolicy(
+                    io.github.pactproject.postgresql.compile.PostgreSqlPolicy policy, Set<Identity> identities)
                     throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                jdbc.validateReferences(grants, defaults, identities);
+                return jdbc.planPolicy(policy, identities);
+            }
+            @Override
+            public void synchronizePolicyDatabase(String database,
+                    List<io.github.pactproject.postgresql.compile.PostgreSqlPolicy.Rule> rules,
+                    String physicalScope, io.github.pactproject.api.WriteScopeVerifier verifier)
+                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException,
+                    io.github.pactproject.api.exception.BackendException {
+                jdbc.synchronizePolicyDatabase(database, rules, physicalScope, verifier);
+                if (armed.compareAndSet(true, false)) {
+                    throw new io.github.pactproject.postgresql.api.PostgreSqlClientException("Injected failure after commit");
+                }
             }
             public Set<Grant> getManagedGrants(Set<String> databases)
                     throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
@@ -495,15 +610,7 @@ class PostgreSqlLiveIntegrationTest {
                     Set<DefaultPrivilegeGrant> defaults, Set<DefaultPrivilegeScope> scopes,
                     Set<io.github.pactproject.postgresql.model.DefaultPrivilegeOverride> overrides)
                     throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                assertTrue(defaults.isEmpty() && scopes.isEmpty() && overrides.isEmpty());
-                for (String database : new java.util.TreeSet<>(databases)) {
-                    var local = grants.stream().filter(grant -> database.equals(grant.database()))
-                            .collect(java.util.stream.Collectors.toSet());
-                    jdbc.synchronize(Set.of(database), local, Set.of(), Set.of(), Set.of());
-                    if (armed.compareAndSet(true, false)) {
-                        throw new io.github.pactproject.postgresql.api.PostgreSqlClientException("Injected failure after commit");
-                    }
-                }
+                jdbc.synchronize(databases, grants, defaults, scopes, overrides);
             }
         };
         try {
@@ -516,7 +623,7 @@ class PostgreSqlLiveIntegrationTest {
             var secondConnect = permissionAccess(role, Map.of("database", second), Map.of("database", Set.of("CONNECT")));
             var previous = new PactState(Set.of(firstConnect, new Access(role,
                     new Resource(BACKEND_ID, Map.of("database", second)), Map.of())));
-            var desired = new PactState(Set.of(secondConnect));
+            var desired = new PactState(Set.of(secondConnect), Set.of(), emptyPolicy(first).resourceScopes());
             var backend = new PostgreSqlBackend(BACKEND_ID, faulting);
             backend.prepareTransaction(PactState.empty(), previous).apply();
             var expected = Set.of(new Grant(new GrantTarget(first, null, null, null), role, Privilege.CONNECT));
@@ -586,161 +693,11 @@ class PostgreSqlLiveIntegrationTest {
             );
             assertCanLogin(config, database, role, UPDATED_PASSWORD);
 
-            backend.prepareTransaction(updated, PactState.empty()).apply();
+            backend.prepareTransaction(updated, emptyPolicy(database)).apply();
             assertTrue(client.getManagedGrants(Set.of(database)).isEmpty());
         }
         finally {
             dropDatabaseAndRole(config, database, role);
-        }
-    }
-
-    @Test
-    void reconcilesGrantsWithDelegatedAuthorityAndNoElevatedRoleAttributes()
-            throws Exception {
-        PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                "username", required("PACT_IT_POSTGRESQL_USERNAME"),
-                "password", required("PACT_IT_POSTGRESQL_PASSWORD")
-        ));
-        String suffix = UUID.randomUUID().toString().replace("-", "");
-        String database = "pact_it_grants_" + suffix;
-        String owner = "pact_it_owner_" + suffix;
-        String grantManager = "pact_it_grantor_" + suffix;
-        String appRole = "pact_it_app_" + suffix;
-        String grantManagerPassword = "PactIt-" + suffix;
-        String appPassword = "PactApp-" + suffix;
-        String schema = "managed";
-
-        try {
-            createDelegatedGrantFixture(
-                    adminConfig,
-                    database,
-                    owner,
-                    grantManager,
-                    grantManagerPassword,
-                    appRole,
-                    appPassword,
-                    schema,
-                    true
-            );
-
-            PostgreSqlConfig grantManagerConfig = PostgreSqlConfig.from(
-                    Map.of(
-                            "jdbc-url", adminConfig.jdbcUrl(),
-                            "username", grantManager,
-                            "password", grantManagerPassword,
-                            "reconciliation-mode", "grantor"
-                    )
-            );
-            JdbcPostgreSqlClient client =
-                    new JdbcPostgreSqlClient(grantManagerConfig);
-            PostgreSqlBackend backend =
-                    new PostgreSqlBackend(BACKEND_ID, client);
-            PactState desired = grantsOnlyState(database, schema, appRole);
-
-            assertNoElevatedRoleAttributes(adminConfig, grantManager);
-            backend.prepareTransaction(PactState.empty(), desired).apply();
-            assertEquals(
-                    Set.of(
-                            grant(
-                                    new GrantTarget(database, null, null, null),
-                                    appRole,
-                                    Privilege.CONNECT
-                            ),
-                            grant(
-                                    new GrantTarget(database, schema, null, null),
-                                    appRole,
-                                    Privilege.USAGE
-                            ),
-                            grant(
-                                    new GrantTarget(
-                                            database, schema, TABLE, null
-                                    ),
-                                    appRole,
-                                    Privilege.SELECT
-                            )
-                    ),
-                    client.getManagedGrants(Set.of(database))
-            );
-            assertCanSelect(
-                    adminConfig,
-                    database,
-                    appRole,
-                    appPassword,
-                    schema
-            );
-
-            backend.prepareTransaction(desired, PactState.empty()).apply();
-            assertTrue(client.getManagedGrants(Set.of(database)).isEmpty());
-        }
-        finally {
-            dropDatabaseAndRole(
-                    adminConfig,
-                    database,
-                    owner,
-                    grantManager,
-                    appRole
-            );
-        }
-    }
-
-    @Test
-    void failsWhenPostgreSqlSilentlyIgnoresGrantWithoutGrantOption()
-            throws Exception {
-        PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                "username", required("PACT_IT_POSTGRESQL_USERNAME"),
-                "password", required("PACT_IT_POSTGRESQL_PASSWORD")
-        ));
-        String suffix = UUID.randomUUID().toString().replace("-", "");
-        String database = "pact_it_denied_" + suffix;
-        String owner = "pact_it_owner_" + suffix;
-        String grantManager = "pact_it_grantor_" + suffix;
-        String appRole = "pact_it_app_" + suffix;
-        String grantManagerPassword = "PactIt-" + suffix;
-        String appPassword = "PactApp-" + suffix;
-        String schema = "managed";
-
-        try {
-            createDelegatedGrantFixture(
-                    adminConfig,
-                    database,
-                    owner,
-                    grantManager,
-                    grantManagerPassword,
-                    appRole,
-                    appPassword,
-                    schema,
-                    false
-            );
-
-            PostgreSqlConfig grantManagerConfig = PostgreSqlConfig.from(
-                    Map.of(
-                            "jdbc-url", adminConfig.jdbcUrl(),
-                            "username", grantManager,
-                            "password", grantManagerPassword,
-                            "reconciliation-mode", "grantor"
-                    )
-            );
-            PostgreSqlBackend backend = new PostgreSqlBackend(
-                    BACKEND_ID,
-                    new JdbcPostgreSqlClient(grantManagerConfig)
-            );
-            PactState desired = grantsOnlyState(database, schema, appRole);
-
-            assertThrows(
-                    BackendOperationException.class,
-                    () -> backend.prepareTransaction(PactState.empty(), desired).apply()
-            );
-        }
-        finally {
-            dropDatabaseAndRole(
-                    adminConfig,
-                    database,
-                    owner,
-                    grantManager,
-                    appRole
-            );
         }
     }
 
@@ -794,8 +751,7 @@ class PostgreSqlLiveIntegrationTest {
                     PostgreSqlConfig.from(Map.of(
                             "jdbc-url", adminConfig.jdbcUrl(),
                             "username", oldGrantor,
-                            "password", oldGrantorPassword,
-                            "reconciliation-mode", "authoritative"
+                            "password", oldGrantorPassword
                     ));
             PostgreSqlBackend nonSuperuserBackend = new PostgreSqlBackend(
                     BACKEND_ID,
@@ -867,7 +823,7 @@ class PostgreSqlLiveIntegrationTest {
             );
             assertNoGrantOptions(adminConfig, database, schema);
 
-            backend.prepareTransaction(desired, PactState.empty()).apply();
+            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
             assertTrue(client.getManagedGrants(Set.of(database)).isEmpty());
             assertPublicDefaultsRevoked(
                     adminConfig,
@@ -898,8 +854,7 @@ class PostgreSqlLiveIntegrationTest {
         PostgreSqlConfig authoritativeConfig = PostgreSqlConfig.from(Map.of(
                 "jdbc-url", adminConfig.jdbcUrl(),
                 "username", adminConfig.username(),
-                "password", adminConfig.password(),
-                "reconciliation-mode", "authoritative"
+                "password", adminConfig.password()
         ));
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String database = "pact_it_adopt_" + suffix;
@@ -1144,273 +1099,6 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void grantorModeLeavesUnmanagedLegacyAclInOtherSchemaUntouched()
-            throws Exception {
-        PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                "username", required("PACT_IT_POSTGRESQL_USERNAME"),
-                "password", required("PACT_IT_POSTGRESQL_PASSWORD")
-        ));
-        String suffix = UUID.randomUUID().toString().replace("-", "");
-        String database = "pact_it_shared_" + suffix;
-        String owner = "pact_it_shared_owner_" + suffix;
-        String grantManager = "pact_it_shared_manager_" + suffix;
-        String grantManagerPassword = "PactIt-" + suffix;
-        String runtime = "pact_it_shared_runtime_" + suffix;
-        String externalGrantor = "pact_it_shared_external_" + suffix;
-        String externalRole = "pact_it_shared_reader_" + suffix;
-        String managedSchema = "managed";
-        String externalSchema = "other_application";
-        String table = TABLE;
-        PostgreSqlBackend backend;
-        JdbcPostgreSqlClient client;
-
-        try {
-            try (Connection connection = adminConnection(adminConfig);
-                 Statement statement = connection.createStatement()) {
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(owner) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(grantManager)
-                                + " LOGIN PASSWORD "
-                                + quoteLiteral(grantManagerPassword)
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(runtime) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(externalGrantor)
-                                + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(externalRole) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE DATABASE " + quoteIdentifier(database)
-                                + " OWNER " + quoteIdentifier(owner)
-                );
-            }
-
-            try (Connection connection = databaseConnection(
-                    adminConfig,
-                    database,
-                    adminConfig.username(),
-                    adminConfig.password()
-            ); Statement statement = connection.createStatement()) {
-                statement.execute("SET ROLE " + quoteIdentifier(owner));
-                statement.execute(
-                        "CREATE SCHEMA " + quoteIdentifier(managedSchema)
-                );
-                statement.execute(
-                        "CREATE TABLE " + quoteIdentifier(managedSchema) + "."
-                                + quoteIdentifier(table)
-                                + " (id integer PRIMARY KEY, note text)"
-                );
-                statement.execute(
-                        "INSERT INTO " + quoteIdentifier(managedSchema) + "."
-                                + quoteIdentifier(table)
-                                + " VALUES (1, 'managed data')"
-                );
-                statement.execute(
-                        "CREATE SCHEMA " + quoteIdentifier(externalSchema)
-                );
-                statement.execute(
-                        "CREATE TABLE " + quoteIdentifier(externalSchema) + "."
-                                + quoteIdentifier(table)
-                                + " (id integer PRIMARY KEY, note text)"
-                );
-                statement.execute(
-                        "INSERT INTO " + quoteIdentifier(externalSchema) + "."
-                                + quoteIdentifier(table)
-                                + " VALUES (1, 'external data')"
-                );
-                statement.execute(
-                        "GRANT CONNECT ON DATABASE " + quoteIdentifier(database)
-                                + " TO " + quoteIdentifier(grantManager)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute(
-                        "GRANT USAGE ON SCHEMA " + quoteIdentifier(managedSchema)
-                                + " TO " + quoteIdentifier(grantManager)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute(
-                        "GRANT SELECT, UPDATE ON TABLE "
-                                + quoteIdentifier(managedSchema) + "."
-                                + quoteIdentifier(table) + " TO "
-                                + quoteIdentifier(grantManager)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute(
-                        "GRANT CONNECT ON DATABASE " + quoteIdentifier(database)
-                                + " TO " + quoteIdentifier(externalGrantor)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute(
-                        "GRANT USAGE ON SCHEMA "
-                                + quoteIdentifier(externalSchema) + " TO "
-                                + quoteIdentifier(externalGrantor)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute(
-                        "GRANT SELECT, UPDATE ON TABLE "
-                                + quoteIdentifier(externalSchema) + "."
-                                + quoteIdentifier(table) + " TO "
-                                + quoteIdentifier(externalGrantor)
-                                + " WITH GRANT OPTION"
-                );
-                statement.execute("RESET ROLE");
-
-                statement.execute(
-                        "SET ROLE " + quoteIdentifier(grantManager)
-                );
-                statement.execute(
-                        "GRANT CONNECT ON DATABASE " + quoteIdentifier(database)
-                                + " TO " + quoteIdentifier(runtime)
-                );
-                statement.execute(
-                        "GRANT USAGE ON SCHEMA " + quoteIdentifier(managedSchema)
-                                + " TO " + quoteIdentifier(runtime)
-                );
-                statement.execute(
-                        "GRANT UPDATE ON TABLE "
-                                + quoteIdentifier(managedSchema) + "."
-                                + quoteIdentifier(table) + " TO "
-                                + quoteIdentifier(runtime)
-                );
-                statement.execute("RESET ROLE");
-
-                statement.execute(
-                        "SET ROLE " + quoteIdentifier(externalGrantor)
-                );
-                statement.execute(
-                        "GRANT CONNECT ON DATABASE " + quoteIdentifier(database)
-                                + " TO " + quoteIdentifier(externalRole)
-                );
-                statement.execute(
-                        "GRANT USAGE ON SCHEMA "
-                                + quoteIdentifier(externalSchema) + " TO "
-                                + quoteIdentifier(externalRole)
-                );
-                statement.execute(
-                        "GRANT SELECT ON TABLE "
-                                + quoteIdentifier(externalSchema) + "."
-                                + quoteIdentifier(table) + " TO "
-                                + quoteIdentifier(externalRole)
-                );
-                statement.execute("RESET ROLE");
-            }
-
-            PostgreSqlConfig grantManagerConfig = PostgreSqlConfig.from(
-                    Map.of(
-                            "jdbc-url", adminConfig.jdbcUrl(),
-                            "username", grantManager,
-                            "password", grantManagerPassword,
-                            "reconciliation-mode", "grantor"
-                    )
-            );
-            client = new JdbcPostgreSqlClient(grantManagerConfig);
-            backend = new PostgreSqlBackend(BACKEND_ID, client);
-            PactState desired = grantsOnlyState(
-                    database, managedSchema, runtime
-            );
-
-            assertTablePrivilege(
-                    adminConfig, database, runtime, managedSchema, table,
-                    "UPDATE", true
-            );
-            assertTablePrivilege(
-                    adminConfig, database, externalRole, externalSchema, table,
-                    "SELECT", true
-            );
-            backend.prepareTransaction(PactState.empty(), desired).apply();
-
-            assertEquals(
-                    Set.of(
-                            grant(
-                                    new GrantTarget(database, null, null, null),
-                                    runtime,
-                                    Privilege.CONNECT
-                            ),
-                            grant(
-                                    new GrantTarget(
-                                            database, managedSchema, null, null
-                                    ),
-                                    runtime,
-                                    Privilege.USAGE
-                            ),
-                            grant(
-                                    new GrantTarget(
-                                            database, managedSchema, table, null
-                                    ),
-                                    runtime,
-                                    Privilege.SELECT
-                            )
-                    ),
-                    client.getManagedGrants(Set.of(database))
-            );
-            assertTablePrivilege(
-                    adminConfig, database, runtime, managedSchema, table,
-                    "SELECT", true
-            );
-            assertTablePrivilege(
-                    adminConfig, database, runtime, managedSchema, table,
-                    "UPDATE", false
-            );
-            assertTablePrivilege(
-                    adminConfig, database, externalRole, externalSchema, table,
-                    "SELECT", true
-            );
-            assertTablePrivilege(
-                    adminConfig, database, externalRole, externalSchema, table,
-                    "UPDATE", false
-            );
-            assertEquals(
-                    owner,
-                    tableOwner(adminConfig, database, managedSchema, table)
-            );
-            assertEquals(
-                    owner,
-                    tableOwner(adminConfig, database, externalSchema, table)
-            );
-            assertEquals(
-                    1,
-                    tableRowCount(adminConfig, database, managedSchema, table)
-            );
-            assertEquals(
-                    1,
-                    tableRowCount(adminConfig, database, externalSchema, table)
-            );
-
-            backend.prepareTransaction(desired, PactState.empty()).apply();
-            assertTablePrivilege(
-                    adminConfig, database, runtime, managedSchema, table,
-                    "SELECT", false
-            );
-            assertTablePrivilege(
-                    adminConfig, database, externalRole, externalSchema, table,
-                    "SELECT", true
-            );
-            assertEquals(
-                    1,
-                    tableRowCount(adminConfig, database, externalSchema, table)
-            );
-        }
-        finally {
-            dropDatabaseAndRole(
-                    adminConfig,
-                    database,
-                    owner,
-                    grantManager,
-                    runtime,
-                    externalGrantor,
-                    externalRole
-            );
-        }
-    }
-
-    @Test
     void authoritativeModeAcceptsColumnPrivilegeForTableOwner()
             throws Exception {
         PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
@@ -1421,8 +1109,7 @@ class PostgreSqlLiveIntegrationTest {
         PostgreSqlConfig authoritativeConfig = PostgreSqlConfig.from(Map.of(
                 "jdbc-url", adminConfig.jdbcUrl(),
                 "username", adminConfig.username(),
-                "password", adminConfig.password(),
-                "reconciliation-mode", "authoritative"
+                "password", adminConfig.password()
         ));
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String database = "pact_it_owner_column_" + suffix;
@@ -1475,7 +1162,7 @@ class PostgreSqlLiveIntegrationTest {
                             + quoteLiteral(column) + ", 'SELECT')"
             ));
 
-            backend.prepareTransaction(desired, PactState.empty()).apply();
+            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
         }
         finally {
             dropDatabaseAndRole(adminConfig, database, owner);
@@ -1483,421 +1170,49 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void authoritativeModeAdoptsDefaultsAndRollbackRemovesUndeclaredDefaults()
-            throws Exception {
-        PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                "username", required("PACT_IT_POSTGRESQL_USERNAME"),
-                "password", required("PACT_IT_POSTGRESQL_PASSWORD")
-        ));
-        PostgreSqlConfig authoritativeConfig = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", adminConfig.jdbcUrl(),
-                "username", adminConfig.username(),
-                "password", adminConfig.password(),
-                "reconciliation-mode", "authoritative"
-        ));
+    void leavesNativeDefaultsAndReconcilesTheirMaterializedGrantsOnEveryPass() throws Exception {
+        var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
-        String database = "pact_it_default_adopt_" + suffix;
-        String creator = "pact_it_default_creator_" + suffix;
-        String runtime = "pact_it_default_runtime_" + suffix;
-        String legacyRole = "pact_it_default_legacy_" + suffix;
-        String schema = "managed";
-        String table = "exception_table";
-        JdbcPostgreSqlClient client =
-                new JdbcPostgreSqlClient(authoritativeConfig);
-        PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
-
+        String database = "pact_defaults_" + suffix;
+        String role = "pact_defaults_role_" + suffix;
+        createDatabase(config, database);
         try {
-            createDatabase(adminConfig, database);
-            try (Connection connection = databaseConnection(
-                    adminConfig,
-                    database,
-                    adminConfig.username(),
-                    adminConfig.password()
-            ); Statement statement = connection.createStatement()) {
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(creator) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(runtime) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE ROLE " + quoteIdentifier(legacyRole) + " NOLOGIN"
-                );
-                statement.execute(
-                        "CREATE SCHEMA " + quoteIdentifier(schema)
-                                + " AUTHORIZATION " + quoteIdentifier(creator)
-                );
-                statement.execute("SET ROLE " + quoteIdentifier(creator));
-                statement.execute(
-                        "CREATE TABLE " + quoteIdentifier(schema) + "."
-                                + quoteIdentifier(table) + " (id integer)"
-                );
-                statement.execute(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA "
-                                + quoteIdentifier(schema)
-                                + " GRANT SELECT, UPDATE ON TABLES TO "
-                                + quoteIdentifier(runtime)
-                );
-                statement.execute(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA "
-                                + quoteIdentifier(schema)
-                                + " GRANT USAGE ON SEQUENCES TO "
-                                + quoteIdentifier(runtime)
-                );
-                statement.execute(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA "
-                                + quoteIdentifier(schema)
-                                + " GRANT EXECUTE ON FUNCTIONS TO "
-                                + quoteIdentifier(runtime)
-                );
-                statement.execute(
-                        "ALTER DEFAULT PRIVILEGES IN SCHEMA "
-                                + quoteIdentifier(schema)
-                                + " GRANT DELETE ON TABLES TO "
-                                + quoteIdentifier(legacyRole)
-                );
-                statement.execute("RESET ROLE");
+            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
+                statement.execute("CREATE ROLE " + quoteIdentifier(role));
             }
-
-            DefaultPrivilegeScope tableScope = new DefaultPrivilegeScope(
-                    database, schema, creator, DefaultPrivilegeType.TABLES
-            );
-            DefaultPrivilegeScope sequenceScope = new DefaultPrivilegeScope(
-                    database, schema, creator, DefaultPrivilegeType.SEQUENCES
-            );
-            DefaultPrivilegeScope routineScope = new DefaultPrivilegeScope(
-                    database, schema, creator, DefaultPrivilegeType.ROUTINES
-            );
-            Set<DefaultPrivilegeScope> scopes = Set.of(
-                    tableScope, sequenceScope, routineScope
-            );
-            Set<DefaultPrivilegeGrant> existingDefaults =
-                    client.getManagedDefaultPrivileges(scopes);
-            assertTrue(existingDefaults.contains(new DefaultPrivilegeGrant(
-                    tableScope, legacyRole, Privilege.DELETE
-            )));
-            PactState desired = defaultPrivilegesState(
-                    database, schema, creator, runtime
-            );
-            Set<DefaultPrivilegeGrant> desiredDefaults = Set.of(
-                    new DefaultPrivilegeGrant(
-                            tableScope, runtime, Privilege.SELECT
-                    ),
-                    new DefaultPrivilegeGrant(
-                            tableScope, runtime, Privilege.UPDATE
-                    ),
-                    new DefaultPrivilegeGrant(
-                            sequenceScope, runtime, Privilege.USAGE
-                    ),
-                    new DefaultPrivilegeGrant(
-                            routineScope, runtime, Privilege.EXECUTE
-                    )
-            );
-            var transaction = backend.prepareTransaction(PactState.empty(), desired);
-            transaction.apply();
-
-            assertEquals(desiredDefaults, client.getManagedDefaultPrivileges(scopes));
-            assertTrue(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_table_privilege("
-                            + quoteLiteral(runtime) + ", "
-                            + quoteLiteral(schema + "." + table)
-                            + ", 'SELECT')"
-            ));
-            assertFalse(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_table_privilege("
-                            + quoteLiteral(legacyRole) + ", "
-                            + quoteLiteral(schema + "." + table)
-                            + ", 'DELETE')"
-            ));
-
-            try (Connection connection = databaseConnection(
-                    adminConfig,
-                    database,
-                    adminConfig.username(),
-                    adminConfig.password()
-            ); Statement statement = connection.createStatement()) {
-                statement.execute("SET ROLE " + quoteIdentifier(creator));
-                statement.execute(
-                        "CREATE TABLE " + quoteIdentifier(schema)
-                                + ".future_table (id integer)"
-                );
-                statement.execute(
-                        "CREATE SEQUENCE " + quoteIdentifier(schema)
-                                + ".future_sequence"
-                );
-                statement.execute(
-                        "CREATE FUNCTION " + quoteIdentifier(schema)
-                                + ".future_function() RETURNS integer "
-                                + "LANGUAGE SQL IMMUTABLE AS 'SELECT 1'"
-                );
-                statement.execute("RESET ROLE");
-            }
-            assertTrue(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_table_privilege("
-                            + quoteLiteral(runtime) + ", "
-                            + quoteLiteral(schema + ".future_table")
-                            + ", 'UPDATE')"
-            ));
-            assertFalse(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_table_privilege("
-                            + quoteLiteral(legacyRole) + ", "
-                            + quoteLiteral(schema + ".future_table")
-                            + ", 'DELETE')"
-            ));
-            assertTrue(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_sequence_privilege("
-                            + quoteLiteral(runtime) + ", "
-                            + quoteLiteral(schema + ".future_sequence")
-                            + ", 'USAGE')"
-            ));
-            assertTrue(hasPrivilege(
-                    adminConfig,
-                    database,
-                    "SELECT has_function_privilege("
-                            + quoteLiteral(runtime) + ", "
-                            + quoteLiteral(schema + ".future_function()")
-                            + ", 'EXECUTE')"
-            ));
-
-            transaction.rollback();
-            assertEquals(Set.of(), client.getManagedDefaultPrivileges(scopes));
-        }
-        finally {
-            dropDatabaseAndRole(
-                    adminConfig, database, creator, runtime, legacyRole
-            );
-        }
-    }
-
-    @Test
-    void defaultPrivilegesCoverExistingCreatorOwnedAndFutureObjects()
-                throws Exception {
-            PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
-                    "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                    "username", required("PACT_IT_POSTGRESQL_USERNAME"),
-                    "password", required("PACT_IT_POSTGRESQL_PASSWORD")
-            ));
-            PostgreSqlConfig authoritativeConfig = PostgreSqlConfig.from(Map.of(
-                    "jdbc-url", adminConfig.jdbcUrl(),
-                    "username", adminConfig.username(),
-                    "password", adminConfig.password(),
-                    "reconciliation-mode", "authoritative"
-            ));
-            String suffix = UUID.randomUUID().toString().replace("-", "");
-            String database = "pact_it_defaults_" + suffix;
-            String creator = "pact_it_creator_" + suffix;
-            String otherCreator = "pact_it_other_creator_" + suffix;
-            String runtime = "pact_it_runtime_" + suffix;
-            String schema = "managed";
-            JdbcPostgreSqlClient client =
-                    new JdbcPostgreSqlClient(authoritativeConfig);
-            PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
-
-            try {
-                createDatabase(adminConfig, database);
-                try (Connection connection = databaseConnection(
-                        adminConfig,
-                        database,
-                        adminConfig.username(),
-                        adminConfig.password()
-                ); Statement statement = connection.createStatement()) {
-                    statement.execute(
-                            "CREATE ROLE " + quoteIdentifier(creator) + " NOLOGIN"
-                    );
-                    statement.execute(
-                            "CREATE ROLE " + quoteIdentifier(otherCreator) + " NOLOGIN"
-                    );
-                    statement.execute(
-                            "CREATE ROLE " + quoteIdentifier(runtime) + " NOLOGIN"
-                    );
-                    statement.execute(
-                            "CREATE SCHEMA " + quoteIdentifier(schema)
-                                    + " AUTHORIZATION " + quoteIdentifier(creator)
-                    );
-                    statement.execute(
-                            "GRANT CREATE ON SCHEMA " + quoteIdentifier(schema)
-                                    + " TO " + quoteIdentifier(otherCreator)
-                    );
-                    statement.execute("SET ROLE " + quoteIdentifier(creator));
-                    statement.execute(
-                            "CREATE TABLE " + quoteIdentifier(schema)
-                                    + ".owned_table (id integer)"
-                    );
-                    statement.execute(
-                            "CREATE TABLE " + quoteIdentifier(schema)
-                                    + ".exception_table (id integer)"
-                    );
-                    statement.execute(
-                            "CREATE SEQUENCE " + quoteIdentifier(schema)
-                                    + ".owned_sequence"
-                    );
-                    statement.execute(
-                            "CREATE FUNCTION " + quoteIdentifier(schema)
-                                    + ".owned_function() RETURNS integer "
-                                    + "LANGUAGE SQL IMMUTABLE AS 'SELECT 1'"
-                    );
-                    statement.execute("RESET ROLE");
-                    statement.execute("SET ROLE " + quoteIdentifier(otherCreator));
-                    statement.execute(
-                            "CREATE TABLE " + quoteIdentifier(schema)
-                                    + ".other_owner_table (id integer)"
-                    );
-                    statement.execute("RESET ROLE");
+            try (var connection = databaseConnection(config, database, config.username(), config.password());
+                 var statement = connection.createStatement()) {
+                statement.execute("CREATE SCHEMA " + SCHEMA);
+                statement.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA " + SCHEMA
+                        + " GRANT SELECT ON TABLES TO " + quoteIdentifier(role));
+                String catalogQuery = """
+                        SELECT oid::text || ':' || xmin::text || ':' || defaclacl::text
+                        FROM pg_default_acl
+                        WHERE defaclnamespace = 'pact_it'::regnamespace
+                        """;
+                String before;
+                try (var rows = statement.executeQuery(catalogQuery)) {
+                    assertTrue(rows.next());
+                    before = rows.getString(1);
+                    assertFalse(rows.next());
                 }
-
-                PactState desired = defaultPrivilegesState(
-                        database, schema, creator, runtime
-                );
-                backend.prepareTransaction(PactState.empty(), desired).apply();
-
-                DefaultPrivilegeScope tableDefaults = new DefaultPrivilegeScope(
-                        database, schema, creator, DefaultPrivilegeType.TABLES
-                );
-                DefaultPrivilegeScope sequenceDefaults =
-                        new DefaultPrivilegeScope(
-                                database, schema, creator,
-                                DefaultPrivilegeType.SEQUENCES
-                        );
-                DefaultPrivilegeScope routineDefaults = new DefaultPrivilegeScope(
-                        database, schema, creator, DefaultPrivilegeType.ROUTINES
-                );
-                assertEquals(
-                        Set.of(
-                                new DefaultPrivilegeGrant(
-                                        tableDefaults, runtime, Privilege.SELECT
-                                ),
-                                new DefaultPrivilegeGrant(
-                                        tableDefaults, runtime, Privilege.UPDATE
-                                ),
-                                new DefaultPrivilegeGrant(
-                                        sequenceDefaults, runtime, Privilege.USAGE
-                                ),
-                                new DefaultPrivilegeGrant(
-                                        routineDefaults, runtime, Privilege.EXECUTE
-                                )
-                        ),
-                        client.getManagedDefaultPrivileges(Set.of(
-                                tableDefaults, sequenceDefaults, routineDefaults
-                        ))
-                );
-                assertTrue(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".owned_table")
-                                + ", 'SELECT')"
-                ));
-                assertFalse(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".owned_table")
-                                + ", 'DELETE')"
-                ));
-                assertTrue(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".exception_table")
-                                + ", 'SELECT')"
-                ));
-                assertFalse(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".exception_table")
-                                + ", 'UPDATE')"
-                ));
-                assertFalse(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".other_owner_table")
-                                + ", 'SELECT')"
-                ));
-
-                try (Connection connection = databaseConnection(
-                        adminConfig,
-                        database,
-                        adminConfig.username(),
-                        adminConfig.password()
-                ); Statement statement = connection.createStatement()) {
-                    statement.execute("SET ROLE " + quoteIdentifier(creator));
-                    statement.execute(
-                            "CREATE TABLE " + quoteIdentifier(schema)
-                                    + ".future_table (id integer)"
-                    );
-                    statement.execute(
-                            "CREATE SEQUENCE " + quoteIdentifier(schema)
-                                    + ".future_sequence"
-                    );
-                    statement.execute(
-                            "CREATE FUNCTION " + quoteIdentifier(schema)
-                                    + ".future_function() RETURNS integer "
-                                    + "LANGUAGE SQL IMMUTABLE AS 'SELECT 1'"
-                    );
-                    statement.execute("RESET ROLE");
-                    statement.execute(
-                            "GRANT CREATE ON SCHEMA " + quoteIdentifier(schema)
-                                    + " TO " + quoteIdentifier(otherCreator)
-                    );
-                    statement.execute("SET ROLE " + quoteIdentifier(otherCreator));
-                    statement.execute(
-                            "CREATE TABLE " + quoteIdentifier(schema)
-                                    + ".future_other_owner_table (id integer)"
-                    );
-                    statement.execute("RESET ROLE");
+                var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+                var empty = emptyPolicy(database);
+                for (String table : List.of("existing_table", "future_table")) {
+                    statement.execute("CREATE TABLE " + SCHEMA + "." + table + " (id integer)");
+                    assertTablePrivilege(config, database, role, SCHEMA, table, "SELECT", true);
+                    backend.prepareTransaction(empty, empty).apply();
+                    assertTablePrivilege(config, database, role, SCHEMA, table, "SELECT", false);
+                    try (var rows = statement.executeQuery(catalogQuery)) {
+                        assertTrue(rows.next());
+                        assertEquals(before, rows.getString(1));
+                        assertFalse(rows.next());
+                    }
                 }
-                assertTrue(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".future_table")
-                                + ", 'SELECT')"
-                ));
-                assertTrue(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_sequence_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".future_sequence")
-                                + ", 'USAGE')"
-                ));
-                assertTrue(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_function_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".future_function()")
-                                + ", 'EXECUTE')"
-                ));
-                assertFalse(hasPrivilege(
-                        adminConfig, database,
-                        "SELECT has_table_privilege("
-                                + quoteLiteral(runtime) + ", "
-                                + quoteLiteral(schema + ".future_other_owner_table")
-                                + ", 'SELECT')"
-                ));
-
-                backend.prepareTransaction(desired, PactState.empty()).apply();
-                assertTrue(client.getManagedDefaultPrivileges(Set.of(
-                        tableDefaults, sequenceDefaults, routineDefaults
-                )).isEmpty());
             }
-            finally {
-                dropDatabaseAndRole(
-                        adminConfig, database, creator, otherCreator, runtime
-                );
-            }
+        } finally {
+            dropDatabaseAndRole(config, database, role);
+        }
     }
 
     @Test
@@ -1910,8 +1225,7 @@ class PostgreSqlLiveIntegrationTest {
             PostgreSqlConfig authoritativeConfig = PostgreSqlConfig.from(Map.of(
                     "jdbc-url", adminConfig.jdbcUrl(),
                     "username", adminConfig.username(),
-                    "password", adminConfig.password(),
-                    "reconciliation-mode", "authoritative"
+                    "password", adminConfig.password()
             ));
             String suffix = UUID.randomUUID().toString().replace("-", "");
             String database = "pact_it_app_" + suffix;
@@ -1991,7 +1305,7 @@ class PostgreSqlLiveIntegrationTest {
                     statement.execute("RESET ROLE");
                 }
 
-                PactState desired = new PactState(Set.of(
+                var desiredAccesses = new java.util.HashSet<>(Set.of(
                         permissionAccess(
                                 app,
                                 Map.of("database", database),
@@ -2011,45 +1325,15 @@ class PostgreSqlLiveIntegrationTest {
                                 analystTwo,
                                 Map.of("database", database),
                                 Map.of("database", Set.of("CONNECT", "CREATE"))
-                        ),
-                        permissionAccessWithDefaults(
-                                developer,
-                                database,
-                                appSchema,
-                                app,
-                                Map.of("schema", Set.of("USAGE")),
-                                Map.of(
-                                        "table", Set.of(
-                                                "SELECT", "INSERT", "UPDATE", "DELETE"
-                                        ),
-                                        "sequence", Set.of(
-                                                "USAGE", "SELECT", "UPDATE"
-                                        )
-                                )
-                        ),
-                        permissionAccessWithDefaults(
-                                analystOne,
-                                database,
-                                appSchema,
-                                app,
-                                Map.of("schema", Set.of("USAGE")),
-                                Map.of(
-                                        "table", Set.of("SELECT"),
-                                        "sequence", Set.of("SELECT")
-                                )
-                        ),
-                        permissionAccessWithDefaults(
-                                analystTwo,
-                                database,
-                                appSchema,
-                                app,
-                                Map.of("schema", Set.of("USAGE")),
-                                Map.of(
-                                        "table", Set.of("SELECT"),
-                                        "sequence", Set.of("SELECT")
-                                )
                         )
                 ));
+                desiredAccesses.addAll(ownerSelectedAccess(developer, database, appSchema, app,
+                        Set.of("SELECT", "INSERT", "UPDATE", "DELETE"), Set.of("USAGE", "SELECT", "UPDATE")));
+                for (String analyst : Set.of(analystOne, analystTwo)) {
+                    desiredAccesses.addAll(ownerSelectedAccess(analyst, database, appSchema, app,
+                            Set.of("SELECT"), Set.of("SELECT")));
+                }
+                PactState desired = new PactState(desiredAccesses);
                 backend.prepareTransaction(bootstrap, desired).apply();
 
                 assertTablePrivilege(
@@ -2150,6 +1434,9 @@ class PostgreSqlLiveIntegrationTest {
                     );
                     statement.execute("RESET ROLE");
                 }
+                assertTablePrivilege(adminConfig, database, analystOne, appSchema,
+                        "future_records", "SELECT", false);
+                backend.prepareTransaction(desired, desired).apply();
                 for (String analyst : Set.of(analystOne, analystTwo)) {
                     assertTablePrivilege(
                             adminConfig, database, analyst, appSchema,
@@ -2212,7 +1499,7 @@ class PostgreSqlLiveIntegrationTest {
                                 + quoteLiteral(database) + ", 'CREATE')"
                 ));
 
-                backend.prepareTransaction(desired, PactState.empty()).apply();
+                backend.prepareTransaction(desired, emptyPolicy(database)).apply();
             }
             finally {
                 dropDatabaseAndRole(
@@ -2320,7 +1607,9 @@ class PostgreSqlLiveIntegrationTest {
             String schema,
             String appRole
     ) {
-        PactState appState = grantsOnlyState(database, schema, appRole);
+        PactState appState = new PactState(Set.of(permissionAccess(appRole,
+                Map.of("database", database, "schema", schema, "table", TABLE),
+                Map.of("database", Set.of("CONNECT"), "schema", Set.of("USAGE"), "table", Set.of("SELECT")))));
         Access publicAccess = new Access(
                 "PUBLIC",
                 new Resource(
@@ -2458,125 +1747,6 @@ class PostgreSqlLiveIntegrationTest {
         }
     }
 
-    private static void createDelegatedGrantFixture(
-            PostgreSqlConfig config,
-            String database,
-            String owner,
-            String grantManager,
-            String grantManagerPassword,
-            String appRole,
-            String appPassword,
-            String schema,
-            boolean withGrantOption
-    ) throws SQLException {
-        String grantOption = withGrantOption ? " WITH GRANT OPTION" : "";
-        try (Connection connection = adminConnection(config);
-             Statement statement = connection.createStatement()) {
-            statement.execute(
-                    "CREATE ROLE " + quoteIdentifier(owner) + " NOLOGIN"
-            );
-            statement.execute(
-                    "CREATE ROLE " + quoteIdentifier(grantManager)
-                            + " LOGIN PASSWORD "
-                            + quoteLiteral(grantManagerPassword)
-            );
-            statement.execute(
-                    "CREATE ROLE " + quoteIdentifier(appRole)
-                            + " LOGIN PASSWORD " + quoteLiteral(appPassword)
-            );
-            statement.execute(
-                    "CREATE DATABASE " + quoteIdentifier(database)
-                            + " OWNER " + quoteIdentifier(owner)
-            );
-        }
-
-        try (Connection connection = databaseConnection(
-                config,
-                database,
-                config.username(),
-                config.password()
-        ); Statement statement = connection.createStatement()) {
-            statement.execute("SET ROLE " + quoteIdentifier(owner));
-            statement.execute(
-                    "GRANT CONNECT ON DATABASE " + quoteIdentifier(database)
-                            + " TO " + quoteIdentifier(grantManager)
-                            + grantOption
-            );
-            statement.execute(
-                    "CREATE SCHEMA " + quoteIdentifier(schema)
-            );
-            statement.execute(
-                    "CREATE TABLE " + quoteIdentifier(schema) + "."
-                            + quoteIdentifier(TABLE) + " (id integer)"
-            );
-            statement.execute(
-                    "GRANT USAGE ON SCHEMA " + quoteIdentifier(schema)
-                            + " TO " + quoteIdentifier(grantManager)
-                            + grantOption
-            );
-            statement.execute(
-                    "GRANT SELECT ON TABLE " + quoteIdentifier(schema) + "."
-                            + quoteIdentifier(TABLE) + " TO "
-                            + quoteIdentifier(grantManager)
-                            + grantOption
-            );
-        }
-    }
-
-    private static PactState grantsOnlyState(
-            String database,
-            String schema,
-            String role
-    ) {
-        Access access = new Access(
-                role,
-                new Resource(
-                        BACKEND_ID,
-                        Map.of(
-                                "database", database,
-                                "schema", schema,
-                                "table", TABLE
-                        )
-                ),
-                Map.of(
-                        "permissions",
-                        Value.object(
-                                Map.of(
-                                        "database",
-                                        Value.set(Set.of(
-                                                Value.string("CONNECT")
-                                        )),
-                                        "schema",
-                                        Value.set(Set.of(
-                                                Value.string("USAGE")
-                                        )),
-                                        "table",
-                                        Value.set(Set.of(
-                                                Value.string("SELECT")
-                                        ))
-                                )
-                        )
-                )
-        );
-        return new PactState(Set.of(access), Set.of());
-    }
-
-    private static void assertNoElevatedRoleAttributes(
-            PostgreSqlConfig config,
-            String role
-    ) throws SQLException {
-        try (Connection connection = adminConnection(config);
-             Statement statement = connection.createStatement();
-             var rows = statement.executeQuery(
-                     "SELECT rolsuper OR rolcreatedb OR rolcreaterole "
-                             + "FROM pg_catalog.pg_roles WHERE rolname = "
-                             + quoteLiteral(role)
-             )) {
-            assertTrue(rows.next());
-            assertFalse(rows.getBoolean(1));
-        }
-    }
-
     private static void assertCanSelect(
             PostgreSqlConfig config,
             String database,
@@ -2676,55 +1846,6 @@ class PostgreSqlLiveIntegrationTest {
                 Map.of("permissions", Value.object(permissions))
         );
         return new PactState(Set.of(access), Set.of(identity));
-    }
-
-    private static PactState defaultPrivilegesState(
-            String database,
-            String schema,
-            String creator,
-            String role
-    ) {
-        Access defaults = new Access(
-                role,
-                new Resource(BACKEND_ID, Map.of(
-                        "database", database,
-                        "schema", schema
-                )),
-                Map.of(
-                        "permissions", Value.object(Map.of(
-                                "schema", Value.set(
-                                        Set.of(Value.string("USAGE"))
-                                )
-                        )),
-                        "defaultPrivileges", Value.object(Map.of(
-                                "creator", Value.string(creator),
-                                "permissions", Value.object(Map.of(
-                                        "table", Value.set(Set.of(
-                                                Value.string("SELECT"),
-                                                Value.string("UPDATE")
-                                        )),
-                                        "sequence", Value.set(Set.of(
-                                                Value.string("USAGE")
-                                        )),
-                                        "function", Value.set(Set.of(
-                                                Value.string("EXECUTE")
-                                        ))
-                                ))
-                        ))
-                )
-        );
-        Access override = new Access(
-                role,
-                new Resource(BACKEND_ID, Map.of(
-                        "database", database,
-                        "schema", schema,
-                        "table", "exception_table"
-                )),
-                Map.of("permissions", Value.object(Map.of(
-                        "table", Value.set(Set.of(Value.string("SELECT")))
-                )))
-        );
-        return new PactState(Set.of(defaults, override));
     }
 
     private static boolean hasPrivilege(
@@ -2842,30 +1963,19 @@ class PostgreSqlLiveIntegrationTest {
         );
     }
 
-    private static Access permissionAccessWithDefaults(
-            String role,
-            String database,
-            String schema,
-            String creator,
-            Map<String, Set<String>> permissions,
-            Map<String, Set<String>> defaultPermissions
-    ) {
-        return new Access(
-                role,
-                new Resource(BACKEND_ID, Map.of(
-                        "database", database,
-                        "schema", schema
-                )),
-                Map.of(
-                        "permissions", Value.object(valueSets(permissions)),
-                        "defaultPrivileges", Value.object(Map.of(
-                                "creator", Value.string(creator),
-                                "permissions", Value.object(
-                                        valueSets(defaultPermissions)
-                                )
-                        ))
-                )
-        );
+    private static Set<Access> ownerSelectedAccess(String role, String database, String schema, String owner,
+            Set<String> tablePrivileges, Set<String> sequencePrivileges) {
+        return Set.of(
+                permissionAccess(role, Map.of("database", database, "schema", schema),
+                        Map.of("schema", Set.of("USAGE"))),
+                permissionAccess(role, Map.of("database", database, "schema", schema, "table", "*", "owner", owner),
+                        Map.of("table", tablePrivileges)),
+                permissionAccess(role, Map.of("database", database, "schema", schema, "sequence", "*", "owner", owner),
+                        Map.of("sequence", sequencePrivileges)));
+    }
+
+    private static PactState emptyPolicy(String database) {
+        return new PactState(Set.of(), Set.of(), Set.of(new Resource(BACKEND_ID, Map.of("database", database))));
     }
 
     private static Map<String, Value> valueSets(

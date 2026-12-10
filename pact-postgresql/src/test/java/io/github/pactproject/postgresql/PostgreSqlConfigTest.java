@@ -43,17 +43,13 @@ class PostgreSqlConfigTest {
     }
 
     @Test
-    void readsExplicitGrantorCompatibilityMode() {
-        PostgreSqlConfig config = PostgreSqlConfig.from(Map.of(
-                "jdbc-url", "jdbc:postgresql://localhost:5432/postgres",
-                "username", "postgres",
-                "password", "secret",
-                "reconciliation-mode", "grantor"
-        ));
-        assertEquals(
-                PostgreSqlReconciliationMode.GRANTOR,
-                config.reconciliationMode()
-        );
+    void rejectsRemovedReconciliationModeForEveryValue() {
+        for (String mode : Set.of("grantor", "authoritative", "")) {
+            var failure = assertThrows(IllegalArgumentException.class, () -> PostgreSqlConfig.from(Map.of(
+                    "jdbc-url", "jdbc:postgresql://localhost/postgres", "username", "pact",
+                    "password", "secret", "reconciliation-mode", mode)));
+            org.junit.jupiter.api.Assertions.assertTrue(failure.getMessage().contains("reconciliation-mode"));
+        }
     }
 
     @Test

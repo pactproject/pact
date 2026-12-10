@@ -9,8 +9,8 @@ import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.exception.BackendOperationException;
+import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.core.PactCore;
 import io.github.pactproject.core.exception.ApplyException;
@@ -101,7 +101,10 @@ class PostgreSqlDblinkLiveIntegrationTest {
                                     "foreignDataWrapper", "dblink_fdw"),
                             "access", List.of(Map.of("users", List.of(developer), "permissions",
                                     Map.of("foreignDataWrapper", List.of("USAGE")))));
-                    declaration.setAdditionalProperty("spec", Map.of("resources", List.of(developerRule)));
+                    var developerConnect = Map.of(local.id(), Map.of("database", database),
+                            "access", List.of(Map.of("users", List.of(developer), "permissions",
+                                    Map.of("database", List.of("CONNECT")))));
+                    declaration.setAdditionalProperty("spec", Map.of("resources", List.of(developerRule, developerConnect)));
                     var declarations = kubernetesClient.genericKubernetesResources(CR).inNamespace("default");
                     declarations.resource(declaration).create();
                     var provider = new KubernetesStateProvider(kubernetesClient);
@@ -138,10 +141,10 @@ class PostgreSqlDblinkLiveIntegrationTest {
                     var identities = List.of(Map.of("name", role, "backends", List.of(local.id(), remote.id()),
                             "passwordSecretRef", Map.of("name", "login", "key", "verifier")));
                     declaration.setAdditionalProperty("spec", Map.of("identities", identities,
-                            "resources", List.of(developerRule)));
+                            "resources", List.of(developerRule, localDbRule)));
                     declarations.withName("app").edit(cr -> {
                         cr.setAdditionalProperty("spec", Map.of("identities", identities,
-                                "resources", List.of(developerRule)));
+                                "resources", List.of(developerRule, localDbRule)));
                         return cr;
                     });
                     PactState identityState = provider.load();
@@ -233,7 +236,9 @@ class PostgreSqlDblinkLiveIntegrationTest {
                         }
                         execute(a, "DROP SERVER app_link");
                         execute(a, "CREATE SERVER app_link FOREIGN DATA WRAPPER dblink_fdw");
-                        assertThrows(BackendOperationException.class, transaction::apply);
+                        transaction.apply();
+                        assertEquals("true", scalar(a, "SELECT has_server_privilege('" + role
+                                + "', 'app_link', 'USAGE')::text"));
                         assertEquals("0", scalar(a, "SELECT count(*) FROM pg_user_mappings WHERE srvname='app_link'"));
                     }
                 } finally {

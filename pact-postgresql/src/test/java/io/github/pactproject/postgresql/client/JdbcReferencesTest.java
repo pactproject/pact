@@ -3,6 +3,7 @@ package io.github.pactproject.postgresql.client;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.SecretValue;
 import io.github.pactproject.postgresql.PostgreSqlConfig;
+import io.github.pactproject.postgresql.api.PostgreSqlDatabaseDependencyException;
 import io.github.pactproject.postgresql.model.*;
 import org.junit.jupiter.api.Test;
 import java.sql.SQLException;
@@ -10,6 +11,62 @@ import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcReferencesTest {
+    @Test void ruleRolesReadOneExactSetAndRejectMissingDuplicateOrMalformedRows() throws Exception {
+        String quoted = "Mixed\"Role";
+        var required = Set.of(quoted, "reader", "ensured");
+        List<Object> quotedRow = List.of(10L, quoted);
+        List<Object> readerRow = List.of(11L, "reader");
+        var reads = new ArrayList<Map<Integer, Object>>();
+        var writes = new ArrayList<String>();
+        var valid = JdbcOwnershipTest.connection((sql, values) -> {
+            assertFalse(sql.contains(quoted));
+            reads.add(Map.copyOf(values));
+            return List.of(readerRow, quotedRow);
+        }, writes);
+        JdbcReferences.requireRoles(valid, required, Set.of("ensured"));
+        JdbcReferences.requireRoles(valid, Set.of("ensured"), Set.of("ensured"));
+        assertEquals(List.of(Map.of(1, List.of(quoted, "reader"))), reads);
+
+        assertEquals("PostgreSQL reference does not exist: role 'reader'", assertThrows(SQLException.class,
+                () -> JdbcReferences.requireRoles(JdbcOwnershipTest.connection((sql, values) -> List.of(quotedRow), writes),
+                        required, Set.of("ensured"))).getMessage());
+        for (var rows : List.of(List.of(readerRow, quotedRow, readerRow),
+                List.of(readerRow, List.<Object>of(0L, quoted)),
+                List.of(readerRow, List.<Object>of(10L, "mixed\"role")))) {
+            assertThrows(SQLException.class, () -> JdbcReferences.requireRoles(
+                    JdbcOwnershipTest.connection((sql, values) -> rows, writes), required, Set.of("ensured")));
+        }
+        assertTrue(writes.isEmpty());
+    }
+
+    @Test void databaseScopesReadOneExactSetAndAttributeUnavailableDatabases() throws Exception {
+        String quoted = "Mixed\"Database";
+        var databases = Set.of(quoted, "second");
+        List<Object> quotedRow = List.of(10L, false, true, quoted);
+        List<Object> secondRow = List.of(20L, false, true, "second");
+        var reads = new ArrayList<Map<Integer, Object>>();
+        var writes = new ArrayList<String>();
+        var valid = JdbcOwnershipTest.connection((sql, values) -> {
+            assertFalse(sql.contains(quoted));
+            reads.add(Map.copyOf(values));
+            return List.of(secondRow, quotedRow);
+        }, writes);
+        assertEquals(Map.of(quoted, "postgresql:123:10", "second", "postgresql:123:20"),
+                JdbcPostgreSqlClient.physicalScopes(valid, "123", databases));
+        assertEquals(Map.of(), JdbcPostgreSqlClient.physicalScopes(valid, "123", Set.of()));
+        assertEquals(List.of(Map.of(1, List.of(quoted, "second"))), reads);
+
+        for (var rows : List.of(List.of(quotedRow), List.of(quotedRow, secondRow, secondRow),
+                List.of(quotedRow, List.<Object>of(20L, true, true, "second")),
+                List.of(quotedRow, List.<Object>of(20L, false, false, "second")),
+                List.of(quotedRow, List.<Object>of(0L, false, true, "second")))) {
+            assertEquals("second", assertThrows(PostgreSqlDatabaseDependencyException.class,
+                    () -> JdbcPostgreSqlClient.physicalScopes(
+                            JdbcOwnershipTest.connection((sql, values) -> rows, writes), "123", databases)).database());
+        }
+        assertTrue(writes.isEmpty());
+    }
+
     @Test void rejectsMalformedRoleAndMembershipCatalogsBeforeWrites() {
         var config = new PostgreSqlConfig("jdbc:postgresql://localhost/postgres", "pact", "secret");
         var identity = new Identity("db", "member", false, null, null, null, Optional.of(Set.of()));
@@ -84,6 +141,16 @@ class JdbcReferencesTest {
         var failure = assertThrows(SQLException.class, () -> JdbcReferences.identities(existing, Set.of(secret)));
         assertTrue(failure.getMessage().contains("LOGIN"));
         assertFalse(failure.toString().contains("do-not-print-this-password"));
+        assertTrue(writes.isEmpty());
+    }
+
+    @Test void previewInspectsRoleWithoutRequiringPasswordPlaintext() throws Exception {
+        var writes = new ArrayList<String>();
+        var connection = JdbcOwnershipTest.connection((sql, values) -> List.of(List.of(11L, true)), writes);
+        var secret = new Identity("db", "member", true, "namespace/cred#password", "1", null);
+
+        assertEquals(Map.of("member", true), JdbcReferences.identityLogins(connection, Set.of(secret), true));
+        assertThrows(SQLException.class, () -> JdbcReferences.identities(connection, Set.of(secret)));
         assertTrue(writes.isEmpty());
     }
 }
