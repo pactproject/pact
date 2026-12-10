@@ -19,8 +19,9 @@ description: Готовит и проверяет декларации PACT Data
 | Kubernetes DataAccess | `pact-kubernetes/README.md`; для API group, версии или полей — `charts/pact/templates/dataaccess-crd.yaml`; для values, RBAC и Secret — `charts/pact/README.md` |
 | Filesystem | `README.md` и filesystem-пример выбранного backend |
 | Синтаксис, привилегии и границы | `pact-<plugin>/README.md` для `postgresql`, `ranger`, `artifact-keeper`, `elasticsearch` или `grafana`; для Elasticsearch также `pact-elasticsearch/OPERATOR_GUIDE.ru.md` |
+| PostgreSQL: составить или проверить правило | [Контракт селекторов, прямых ACL, denyPermissions и ownership](../../../pact-postgresql/SPEC.ru.md) и [сценарии с ожидаемыми правами](../../../pact-postgresql/SPEC-SCENARIOS.ru.md) |
 | Сбой и компенсация | `pact-kubernetes/README.md`, `DIAGNOSTICS.md` и разделы scope, rollback и ограничений backend |
-| Preview | `docs/pact-preview-api.md` и `pact-postgresql/README.md` |
+| Preview | [Формат запроса и ответа HTTP API](../../../docs/pact-preview-api.md) и `pact-postgresql/README.md` |
 
 Найди в `backends[]` нужный `id`, его `type`, границы экземпляра и режим
 reconciliation. Декларации ссылаются на настроенный `id`; `type` выбирает
@@ -42,6 +43,9 @@ reconciliation. Декларации ссылаются на настроенн�
   DataAccess разных ресурсов. Удаление одного ресурса сохраняет доступ,
   который всё ещё запрошен в другом. Сопоставь пустое состояние и удаление
   последней декларации с контрактом конкретного backend.
+  Kubernetes завершает удаление независимо от сверки PACT. Если задача —
+  подтвердить отзыв, проверь состояние в бэкенде или доступ из новой сессии
+  приложения. Исчезновение CR подтверждает только его удаление из Kubernetes.
 - PostgreSQL всегда authoritative. Точная текущая ссылка на базу включает её
   даже при пустом доступе или нуле совпадений селектора; такая ссылка с пустым
   desired ACL отзывает неописанные прямые ACL. Удаление последней ссылки
@@ -66,8 +70,9 @@ reconciliation. Декларации ссылаются на настроенн�
 ## Текущие проходы и preview
 
 Kubernetes по умолчанию выполняет reconciliation по событиям. Положительный
-`reconciliation-interval-millis` включает последовательный периодический проход
-по текущим CR и Secrets; `0` отключает таймер. Это повторно разрешает внешние
+`reconciliation-interval-millis` задаёт паузу после завершения прохода по
+текущим CR и Secrets; `0` отключает таймер. Следующий проход выполняется
+последовательно с событиями. Это повторно разрешает внешние
 ссылки и может исправить дрейф, но явный UUID не переключается на новый объект.
 `reconciliation-backends` ограничивает принудительную сверку неизменных
 деклараций списком настроенных ID через запятую. Если ключ опущен, участвуют
