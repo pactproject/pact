@@ -114,6 +114,11 @@ operational requirements belong in each module's README.
 For Elasticsearch DataAccess recipes and scope, see the
 [operator guide (Russian)](pact-elasticsearch/OPERATOR_GUIDE.ru.md).
 
+The [`pact-dataaccess` OpenCode skill](.opencode/skills/pact-dataaccess/SKILL.md)
+helps Russian-speaking operators write and review declarations and diagnose
+reconciliation against the checked-out source and documentation. OpenCode
+discovers the skill when run from this repository.
+
 ## Configuration and execution
 
 PACT is configured with a YAML file that selects one state provider and one or

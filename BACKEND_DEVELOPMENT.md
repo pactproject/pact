@@ -58,7 +58,7 @@ PACT's current backend modules do not yet follow one uniform internal layout:
 | Backend | Existing structure | Transaction pattern |
 | --- | --- | --- |
 | Ranger | `compile`, `sync`, `api`, `client`, config and backend | By default reconciles every policy in the configured service; `managed-only` opts into limiting writes/deletes to policies labeled `managed`. Ensures missing policy users, creating them with random passwords that are not retained. |
-| PostgreSQL | `compile`, `model`, `sync`, `api`, `client`, config and backend | Reconciles ACLs authoritatively by default, with explicit grantor compatibility mode. Explicit ownership is authoritative-only; rollback reapplies previous grants/defaults and declared owners across the transition scope. First ownership assignments without a previous constraint and identity/password effects can survive compensation. |
+| PostgreSQL | `compile`, `model`, `sync`, `api`, `client`, config and backend | Reconciles direct ACLs authoritatively across grantors in currently referenced databases. Rollback reapplies previous ACLs and explicitly declared owners in attempted databases that remain in scope. First ownership assignments without a previous constraint and identity/password effects can survive compensation. |
 | Artifact Keeper | `sync`, `model`, `api`, `client`, config and backend | Treats permissions returned by the configured service as the actual state and deletes permissions absent from desired state. Backend coordinates compilation, immutable actual state, per-apply account caching and diff application; performs read-only reference validation in `prepareTransaction` and uses previous-state compensation. Missing `svc-` usernames trigger service-account creation. Account metadata determines logical principal types; the current API writes service-account permissions as `service_account`; the retired `legacy` profile is rejected during backend initialization. |
 | Elasticsearch | `compile`, `model`, `sync`, `api`, `client`, config and backend | Official Java client 9.2.3; reconciles owned roles and native-user assignments; rollback synchronizes the previous declaration. Index/cluster privileges and existing roles; `managed` preserves foreign assignments for compatibility, `authoritative` enforces exact roles within declared user scope. Identity creation/rotation is separate from grants. |
 
@@ -144,18 +144,21 @@ name need an explicit contract rather than an invented durable ID.
 
 Distinguish the following cases:
 
-- Missing or ambiguous desired references fail before all permission and
-  identity writes. Do not drop declarations or create external targets to
-  satisfy them; documented principal ensure/create capabilities remain explicit.
+- Missing required or ambiguous desired references fail before permission and
+  identity writes. PostgreSQL vNext object selectors can match zero objects in
+  a confirmed database, including selectors with exact names. Missing required
+  databases or roles still fail. Create external targets or principals only
+  where the backend explicitly supports it and the declaration authorizes it.
 - Actual permissions may outlive their target or principal. When native IDs and
   ownership/scope metadata allow precise in-scope revocation, retain every
   physical permission ID, including duplicates, and reconcile without a missing
   display-name lookup. Never transfer grants merely because a name is reused.
   Native cascade removal is already converged. If safe scope/type cannot be
   established, return a checked, actionable error rather than guess.
-- Missing previous targets must not block precise final-removal cleanup when
-  the native API supports it. Retain recoverable old/attempted scopes and respect
-  the previous declaration's selector semantics.
+- Missing previous targets must not block cleanup in authorized scope when
+  the native API supports it. Backends can retain recoverable old/attempted
+  scopes when their documented write boundary permits it. PostgreSQL vNext
+  never writes to a database released by the current source.
 - Failed, filtered, incomplete or malformed catalogs do not prove deletion.
   Require complete authoritative reads and service-account privileges; errors
   stop writes. Distinguish exact not-found responses from authorization and
@@ -172,8 +175,11 @@ repair: after startup core normally skips equal declarations, and Kubernetes
 resync alone does not refresh external names. Test direct apply and supported
 startup/source transitions and enabled periodic passes. Kubernetes
 `reconciliation-interval-millis` (default 0) forces a fresh aggregate source/Secret
-read and the same core transaction path on one serial worker. It does not invoke
-unused configured backends or persist recovery history across restarts.
+read and the same core transaction path on one serial worker. Optional
+`reconciliation-backends` limits equality bypass to the listed instance IDs.
+Changes, pending recovery, startup, and required read-only overlap checks
+continue to run across the participating scope. Unused configured backends stay
+out of scope. Recovery history lasts for the lifetime of the process.
 Log backend ID, native object/permission IDs, target
 type and phase so aggregated-state failures are distinguishable from the event
 that exposed them. The required lifecycle matrix is B12 in [TESTING.md](TESTING.md).
@@ -259,9 +265,10 @@ Preparation should not perform mutations. A transaction should capture
 immutable plans and context, not depend on mutable fields shared between
 calls. Snapshots may assist planning/restoration, but are not a substitute
 for the previous agreed declaration as the restoration target. Ranger reapplies
-compiled previous policies; PostgreSQL reapplies previous grants/default ACLs
-across the transition scope; Elasticsearch reverses the transition through
-its normal synchronizer, without reversing credentials. Apply and rollback should be idempotent or safe
+compiled previous policies. PostgreSQL vNext reapplies previous direct ACLs
+and explicit owners only in attempted databases in the confirmed current scope.
+Elasticsearch uses its normal synchronizer to reverse the transition while
+leaving credentials in place. Apply and rollback should be idempotent or safe
 to retry after partial failure. In the default authoritative mode, reconcile and restore the full
 configured scope. In a preserve-unmanaged opt-in mode, filter both apply and
 rollback consistently so unmanaged objects remain untouched.
@@ -409,10 +416,10 @@ Ranger and PostgreSQL already have most of the layered structure above.
 Preserve their service-specific permission semantics and align ownership
 defaults incrementally. Ranger's `managed-only` setting opts into preserving
 policies without the `managed` label; by default all policies in the configured
-service are reconciled. PostgreSQL defaults to authoritative ACL reconciliation
-across grantors, scoped by databases in previous or desired state. Explicit
-`grantor` mode retains the compatibility boundary. Elasticsearch also defaults
-to authoritative assignments with explicit `managed` compatibility mode.
+service are reconciled. PostgreSQL uses authoritative ACL reconciliation
+across grantors in databases referenced by the current declarations.
+Elasticsearch defaults to authoritative assignments with an explicit
+`managed` compatibility mode.
 
 Artifact Keeper keeps actual state local to each application, with a per-call
 cache only for newly ensured users. Preserve its service-wide permission scope,

@@ -37,8 +37,9 @@ These instructions cover both new backends and changes to existing plugins.
   read-only reference resolution, diff/synchronization, narrow client interface,
   and HTTP/JDBC implementation. The backend coordinates these responsibilities.
 - Resolve and validate the complete desired state before deleting or creating
-  permissions. Reject missing or ambiguous names; never pick the first fuzzy
-  match. Preserve target type and scope when converting names to IDs.
+  permissions. Reject missing required names and ambiguous references. Treat
+  zero matches as valid only where the documented selector contract permits
+  them. Preserve target type and scope when converting names to IDs.
 - Desired state is authoritative within the documented backend scope. Do not
   silently introduce preserve-unmanaged behavior or broaden that scope.
   The required default for all backends is `authoritative`; see the current
@@ -96,10 +97,9 @@ These instructions cover both new backends and changes to existing plugins.
   ownership are checked after expansion. Preserve legacy singular input.
 - The controller reconciles aggregated state across resources, preserves the
   last successful `status.lastAppliedSpec` on failure, restores it on startup,
-  and, when finalizers are enabled (the default), removes them only after cleanup
-  succeeds. Explicit `finalizers-enabled: false` opts out and removes existing
-  PACT finalizers even if cleanup fails; deletion cleanup is then best effort.
-  Preserve status snapshot
+  and removes any legacy PACT finalizer it observes without waiting for backend
+  cleanup. Preserve other controllers' finalizers. DataAccess deletion requests
+  best-effort reconciliation of the remaining declarations. Preserve status snapshot
   compatibility and unknown fields in the CRD when extending declarations.
   Removing one declaration must retain access still requested by another.
 - Core groups both accesses and identities by backend ID, rejects unknown IDs,
@@ -156,15 +156,15 @@ Implementation rules:
   mutations, including identity writes. Check externally supplied privilege
   catalogs read-only; do not hard-code an obsolete privilege list.
 - Resolve exact references to canonical typed IDs within the correct parent
-  scope. Load all catalog pages; reject missing/ambiguous matches and malformed
-  responses. Name/ID-equivalent declarations should produce no rewrite.
+  scope. Load all catalog pages. Reject missing required or ambiguous matches
+  and malformed responses. Name/ID-equivalent declarations should produce no rewrite.
   Define cache lifetime so renames and newly created objects become visible.
 - Normalize actual/desired objects before diffing. Aggregate overlapping
   declarations deterministically; make create/update/delete/no-op and duplicate
   handling explicit. Verify scope and ownership before destructive operations.
 - Expect external rename/move/deletion/recreation of targets and principals.
   Define name-following versus native-ID selectors; reused names and ID-looking
-  names must not adopt old grants. Missing desired references fail before writes.
+  names must not adopt old grants. Missing required references fail before writes.
   Permit precise in-scope cleanup of orphan actual grants and missing previous
   targets where supported, retaining all physical permission IDs without a
   deleted display-name lookup. Catalog failures or incomplete reads are not
@@ -236,8 +236,9 @@ Implementation rules:
   cleanup scope, read-only preflight validation, or optimized restoration.
   Snapshots can assist planning, but arbitrary pre-call external state is not
   the restoration target. Ranger reapplies compiled previous policies;
-  PostgreSQL reapplies previous grants/defaults across the transition scope;
-  Elasticsearch uses its ordinary synchronizer on the reversed transition.
+  PostgreSQL vNext reapplies previous direct grants and explicit owners only
+  in attempted databases within confirmed current scope. Elasticsearch uses
+  its ordinary synchronizer on the reversed transition.
 - Core prepares every changed backend before applying any, in deterministic
   backend-ID order. If preparation fails, no apply has started and no rollback
   runs. A failing prepareTransaction must leave no mutations or leaked resources of its own.
@@ -246,12 +247,13 @@ Implementation rules:
   including the failing transaction: writes may have partially succeeded or
   their success response may have been lost. Prepared but unstarted
   transactions are never rolled back by core.
-- Retain the union of previous and attempted target scopes for restoration.
-  If a failed transition added grants in database B while moving from A to B,
-  restoring A must also remove attempted grants in B. `apply(previous)` alone
-  is insufficient if the plugin derives scope only from its argument. Direct
-  `apply(empty)` on a fresh backend need not know the scope captured by
-  `prepareTransaction(previous, empty)`.
+- Retain previous and attempted target scopes for restoration within the
+  backend's documented write boundary. When vNext PostgreSQL moves a final
+  database reference from A to B, leave A untouched and restore previous
+  policy in attempted B if its reference remains current. Backends that
+  authorize cleanup from previous state may need both scopes.
+  `apply(previous)` alone can omit attempted scopes, so pass them explicitly
+  to the transaction where recovery requires them.
 - Keep plans, snapshots and apply progress isolated per transaction; do not
   depend on mutable working state left by a different call. Test recovery
   after partial apply and retry; verify optimized recovery against previous
@@ -315,42 +317,44 @@ Implementation rules:
 
 ### PostgreSQL
 
+- Read `pact-postgresql/SPEC.ru.md` for the PostgreSQL policy contract.
+- Authoritative direct ACL and ownership scope is the union of exact database
+  references in current source declarations. Require a superuser connection.
+  A database with zero object matches, users or privileges still participates.
+  Removing the last reference releases the database with its current ACLs and
+  owners. Previous and attempted references do not reauthorize writes, including
+  during compensation. A missing current database blocks preparation. Check
+  physical cluster/database identities and confirm current Kubernetes source
+  before starting database writes. Use one writer per physical scope.
+- Support database/schema/table/column, sequence and routine siblings, and
+  foreign-data wrappers and servers. Parse `*`, `?`, and escapes for object
+  names. Database, principal, and `owner` values remain exact. Exact routines
+  need argument signatures including `()`; name patterns select overloads.
+  An unmatched exact or pattern selector contributes no grants. Unknown
+  required roles and incomplete catalogs block writes. Ancestor grants
+  derived from a rule apply only along fully matched paths.
+- Include direct ACLs across grantors and `PUBLIC` in the documented database
+  scope. Reject the obsolete `reconciliation-mode` and
+  `preserve-default-public-privileges` keys and active `defaultPrivileges`
+  rules. Keep native default ACLs unchanged. Reconcile their materialized
+  direct grants normally. Keep dblink user mapping and foreign server creation
+  outside the plugin. `rowPolicy` remains unsupported.
 - Object ownership is opt-in through `access.ownership: [schema, table, ...]`
-  (filesystem: `attributes.ownership`); the principal is the owner. Without an
-  explicit constraint, do not change ownership or choose a default/fallback role.
-  Removing the final ownership declaration stops managing the owner and leaves
-  it in place. No recursive adoption of schema/database children is implied;
-  native owned-sequence dependencies still apply. Resolve canonical objects,
-  roles and ownership conflicts before identity writes. Ownership requires
-  authoritative mode and is applied before default-derived grants and ACLs.
-  Compensation restores only explicitly declared previous owners. A committed
-  first assignment survives compensation when no previous owner was declared;
-  do not save or depend on an original-owner snapshot. Startup reapplies current
-  explicit constraints within recoverable scope, not unknown original owners.
-- Preserve database/schema/table/column and sibling sequence/function/procedure
-  targets. Names are exact; wildcards are unsupported. Routine references need
-  exact argument signatures, including `()`; resolve overloads through catalogs.
-  Privileges at different hierarchy levels are independent.
-- Default `reconciliation-mode: authoritative` requires superuser authority
-  and reconciles direct ACLs across grantors, using `SET ROLE` and cascading
-  revokes. Explicit ownership and role membership have separate scopes. Built-in PUBLIC privileges participate
-  as ordinary ACLs; remove them when undeclared. The removed
-  `preserve-default-public-privileges` key must fail config validation.
-- Explicit `grantor` retains the compatibility scope: only ACLs issued by the
-  configured login, excluding PUBLIC/other grantors. Databases in previous OR
-  desired access state determine cleanup scope. Use a dedicated grantor and
-  do not overlap independently reconciled scopes.
-- `defaultPrivileges` is implemented: creator/schema/type-scoped native defaults
-  plus existing creator-owned objects; exact-object declarations override
-  default-derived grants. Preserve separate default-ACL snapshot/cleanup scope.
-  PostgreSQL RLS / `rowPolicy` in the README is a proposal, not implemented input.
+  (filesystem: `attributes.ownership`). The principal is the requested owner.
+  Resolve canonical objects, role references, conflicts and owned-sequence
+  dependencies before identity writes. Owner-filtered restrictions must
+  remain stable against projected ownership. Apply owners before reconciling
+  ACLs against the resulting owners. Removing ownership leaves the owner in
+  place. Compensation reapplies explicitly declared previous owners in the
+  current attempted scope. First assignments can survive compensation.
+  Keep native dependent sequence behavior and avoid recursive adoption.
 - Identities can ensure roles independently of grants and rotate Secret-backed
   passwords. Existing role attributes stay unchanged; accounts are not dropped.
   Identity changes precede grants and are not reversed by grant compensation.
   JDBC reconciliation is atomic per database, not across databases. Check actual
   ACL results: successful SQL execution alone does not prove a grant took effect.
 - Explicit Kubernetes `spec.identities[].roleMemberships` manages direct role
-  membership cluster-wide in authoritative mode on PostgreSQL 16 or later.
+  membership cluster-wide on PostgreSQL 16 or later.
   Omitted fields or identities leave membership alone. `[]` clears direct
   memberships within scope. The optional `role-membership-allowlist` limits both
   grants and revokes; with the key omitted, all direct memberships of an opted-in
@@ -453,8 +457,10 @@ Implementation rules:
   PostgreSQL, and Elasticsearch. Distinguish it from focused Artifact Keeper IT.
   Ranger scenarios verify its API/ServiceDefs without running the four target
   applications. Full Maven live-suite runs also include Kubernetes tests.
-- Filesystem E2E applies desired and empty state through the same application
-  instance, then checks that the actual backend grants were removed.
+- Filesystem E2E uses the same application instance throughout. For PostgreSQL
+  vNext it verifies that releasing the last reference retains ACLs and that
+  an explicit in-scope empty policy revokes managed grants. Other participating
+  backends exercise their documented empty-state cleanup.
   The Compose filesystem E2E covers Ranger, Artifact Keeper, PostgreSQL and
   Elasticsearch. Elasticsearch checks real read/write enforcement, a privilege
   update, an unrelated index boundary, empty-state revocation and generated-role
