@@ -119,6 +119,29 @@ class PactCoreTest {
     }
 
     @Test
+    void selectiveForcePreservesStartupAndDeferredRetryForUnselectedBackend() throws Exception {
+        var selected = new TestBackend("selected");
+        var other = new TestBackend("other");
+        var unused = new TestBackend("unused");
+        var core = new PactCore(List.of(selected, other, unused));
+        var desired = state(access("alice", "selected", "table", "events"),
+                access("bob", "other", "table", "audit"));
+        var forcedBackends = Set.of("selected", "unused");
+        core.restoreAppliedState(desired);
+        core.reconcile(desired, Set.of("other"), forcedBackends, () -> {});
+        assertEquals(1, selected.applyCount());
+        assertEquals(0, other.applyCount());
+        core.reconcile(desired, Set.of(), forcedBackends, () -> {});
+        assertEquals(2, selected.applyCount());
+        assertEquals(1, other.applyCount());
+
+        core.reconcile(desired, Set.of(), Set.of(), () -> {});
+        assertEquals(2, selected.applyCount());
+        assertEquals(1, other.applyCount());
+        assertEquals(0, unused.applyCount());
+    }
+
+    @Test
     void forcedPassRetainsPrepareOrderingForEqualBackends() throws Exception {
         var operations = new ArrayList<String>();
         var core = new PactCore(List.of(transactionBackend("b", operations), transactionBackend("a", operations)));

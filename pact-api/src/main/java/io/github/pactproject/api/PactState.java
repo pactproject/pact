@@ -6,14 +6,20 @@ import java.util.Map;
 
 public record PactState(
         Set<Access> accesses,
-        Set<Identity> identities
+        Set<Identity> identities,
+        Set<Resource> resourceScopes
 ) {
     public PactState(Set<Access> accesses) {
         this(accesses, Set.of());
     }
 
     public PactState(Set<Access> accesses, Set<Identity> identities) {
+        this(accesses, identities, Set.of());
+    }
+
+    public PactState(Set<Access> accesses, Set<Identity> identities, Set<Resource> resourceScopes) {
         this.accesses = Set.copyOf(accesses);
+        this.resourceScopes = Set.copyOf(resourceScopes);
         Map<String, Identity> byPrincipal = new HashMap<>();
         for (Identity identity : identities) {
             String key = identity.backendId() + "\u0000" + identity.principal();
@@ -38,7 +44,8 @@ public record PactState(
                 accesses,
                 identities.stream()
                         .map(Identity::withoutPassword)
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet())
+                        .collect(java.util.stream.Collectors.toUnmodifiableSet()),
+                resourceScopes
         );
     }
 }

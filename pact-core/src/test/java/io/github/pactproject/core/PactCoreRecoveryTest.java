@@ -11,6 +11,40 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PactCoreRecoveryTest {
     @Test
+    void newExclusiveScopeCannotOverlapAnUnchangedBackend() throws Exception {
+        var writes = new ArrayList<String>();
+        var core = new PactCore(List.of(exclusiveBackend("first", writes), exclusiveBackend("second", writes)));
+        var first = access("first", "db");
+        core.apply(state(first));
+        writes.clear();
+
+        var failure = assertThrows(ApplyException.class,
+                () -> core.reconcile(state(first, access("second", "db")), Set.of(), Set.of("second"), () -> {}));
+        assertEquals("second", failure.backendId());
+        assertTrue(failure.getCause().getMessage().contains("overlaps"));
+        assertTrue(writes.isEmpty(), "Collision must stop every application before writes");
+    }
+
+    private Backend exclusiveBackend(String id, List<String> writes) {
+        return new Backend() {
+            public String id() { return id; }
+            public boolean requiresCurrentSource() { return true; }
+            public void apply(PactState state) { fail("Expected prepared application"); }
+            public BackendTransaction prepareTransaction(PactState previous, PactState desired,
+                    Set<PactState> recovery, WriteScopeVerifier verifier) {
+                return new BackendTransaction() {
+                    public Set<String> exclusiveWriteScopes() { return Set.of("cluster:database"); }
+                    public void apply() throws BackendException {
+                        verifier.verify();
+                        writes.add(id);
+                    }
+                    public void rollback() { fail("No write should have started"); }
+                };
+            }
+        };
+    }
+
+    @Test
     void failedForcedPassCompensatesAndNextTickUsesLatestSourceAndAllAttemptedScope() throws Exception {
         var backend = new ScopedBackend("db");
         var core = new PactCore(List.of(backend));
@@ -88,7 +122,7 @@ class PactCoreRecoveryTest {
         assertTrue(backend.actual.contains(b));
 
         var current = target.equals("empty") ? state(stable) : state(access("db", target), stable);
-        core.apply(current);
+        core.reconcile(current, Set.of(), Set.of(), () -> {});
         assertEquals(target.equals("empty") ? Set.of(access("db", "outside"))
                 : Set.of(access("db", target), access("db", "outside")), backend.actual);
         assertEquals(Set.of(state(a), state(b)), backend.lastRecovery);

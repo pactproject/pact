@@ -176,7 +176,7 @@ clears the new `Reports` ACL and leaves `Archive` alone. The same rule applies
 after restoring successful declarations from Kubernetes status.
 
 A missing previous selector contributes no cleanup scope and does not block
-removal or finalizer cleanup. Missing desired objects and ambiguous names
+deletion cleanup. Missing desired objects and ambiguous names
 still fail before writes. A dashboard with an optional folder selector leaves
 that combined scope when moved outside the selected parent. Use a UID without
 a folder constraint when the declaration must follow that dashboard on moves;

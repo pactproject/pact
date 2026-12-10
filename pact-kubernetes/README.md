@@ -30,43 +30,39 @@ even when declarations are equal. It reconciles participating backend scopes,
 including previous/recovery scope, without sending empty state to unused backend
 instances. The snapshot/filesystem provider remains one-shot.
 
+Set `reconciliation-backends: "analytics-db,artifact-registry"` to force
+only those configured backend instance IDs when their declarations are
+unchanged. Omit the key to force every participating instance. An explicit
+empty string keeps the periodic source and Secret reads and forces no equal
+state. Unknown IDs fail provider startup, even when the timer is disabled.
+Startup, changed declarations (including removals and Secret rotations), and
+pending recovery continue to reconcile wherever needed. Read-only checks
+needed to detect overlapping physical write scopes still run for unselected
+instances that require current source.
+
 Periodic passes and resource events share one serial worker. The interval is a
 fixed delay after a periodic pass finishes; slow passes do not accumulate timer
 tasks. Each pass isolates invalid declarations and missing Secrets as described
 below. An incomplete DataAccess catalog prevents reconciliation. Failed or
 deferred transitions retain successful snapshots and are retried at the next
-interval. Successful cleanup releases deleting resources' PACT finalizers.
+interval.
 Shutdown cancels the timer and drains queued work before closing clients.
 The pass uses the normal core prepare/apply/compensation contract and does not
 persist failed-compensation recovery scopes across process restarts.
 
-Finalizers are enabled by default. Set `finalizers-enabled: "false"` to opt out
-for every DataAccess observed by this controller:
+PACT runs without a DataAccess finalizer. At startup
+and during reconciliation, the controller removes legacy `<group>/data-access`
+finalizers from observed resources, including resources already being deleted.
+Other controllers' finalizers are preserved. The controller needs `patch`
+permission on DataAccess resources and their status subresource.
 
-```yaml
-stateProvider:
-  type: kubernetes
-  config:
-    finalizers-enabled: "false"
-```
-
-Restart the controller after changing this setting. With finalizers disabled,
-startup removes existing `<group>/data-access` finalizers from all listed
-resources, including deleting resources, before validation or backend cleanup.
-Event handling also removes this marker when encountered and never adds it.
-Other controllers' finalizers are preserved. The controller still needs `patch`
-permission to remove existing markers and update status.
-
-Deletion still requests reconciliation of the remaining aggregate, preserving
-access requested by other DataAccess resources. Cleanup is best effort in this
-mode: deletion is not blocked by backend failures. A missed delete event, an
-offline controller, or a restart after deletion can leave external grants,
-because the deleted resource's `status.lastAppliedSpec` is gone. Failed cleanup
-is logged, but a deleted object cannot retain error status or provide a durable
-retry trigger. To retain cleanup guarantees, keep the default enabled. When
-opting out, clear `spec.resources` and reconcile successfully before deleting
-if revocation must be confirmed. Re-enabling the setting installs finalizers
-on active resources again; it cannot recover already deleted snapshots.
+Deletion requests reconciliation of the remaining declarations and preserves
+access still requested by another DataAccess. Kubernetes can complete deletion
+before backend cleanup. A missed delete event, an offline controller, or a
+restart after failed cleanup can leave external grants because the deleted
+resource's `status.lastAppliedSpec` is gone. Failed cleanup is logged. When
+revocation must be confirmed, first apply a declaration that revokes the grants
+within the backend's documented scope and wait for successful reconciliation.
 
 `KubernetesConfig` owns resource coordinate parsing and defaults. The
 `controller` package contains informer, queue, status, and finalizer behavior;
@@ -75,6 +71,23 @@ the `compile` package translates DataAccess specs into PACT state.
 The Fabric8 client uses its normal Kubernetes configuration, including the
 in-cluster service account when running in Kubernetes. The configured resource
 is expected to be namespace-scoped and to expose the `status` subresource.
+
+## Read-only preview inputs
+
+The provider's `PreviewStateProvider` implementation can build a proposed state
+from the complete current cluster catalog plus explicit edits. Each upsert is a
+DataAccess YAML manifest with `metadata.namespace`, `metadata.name`, and an
+object `spec`; it adds a resource or replaces the current resource with that
+namespace/name. Each deletion is an exact `namespace/name` pair. The provider
+compiles the resulting aggregate with the same `DataAccessCompiler` and
+identity ownership checks used by normal loading. It does not patch resources,
+statuses, or finalizers and does not start the controller. Referenced Secrets
+may be read to validate identity references, but returned preview states omit
+Secret bytes. Status snapshots are used only for the prior identity password
+version when `lastAppliedUID` matches the current Kubernetes object; older or
+missing provenance leaves that identity version unknown so a backend planner
+can report the preview as incomplete. The controller adds this status marker on
+its next successful reconciliation and preserves unknown status fields.
 
 Use the configured Artifact Keeper backend ID as the key in
 `DataAccess.spec.resources`. A location with `name` identifies a repository;
@@ -183,18 +196,22 @@ resources:
 
 - Startup lists all `DataAccess` resources and rebuilds previous applied state
   from `status.lastAppliedSpec`. It reconciles current active specs before
-  starting the informer. Enabled finalizers are installed before backend writes.
+  starting the informer. Legacy finalizers are removed before backend writes.
   Core reconciles participating backends even when current and restored
   declarations are equal.
 - A malformed declaration, an unavailable password Secret, or a reference error
   attributed to an individual grant during backend preparation (such as a missing
-  Artifact Keeper repository) marks the declaring `DataAccess` as `Error`.
+  required Artifact Keeper user) marks the declaring `DataAccess` as `Error`.
   Reconciliation uses that object's last successful declaration when available
   and applies the other valid declarations as an aggregate. If a backend needs
   an unavailable Secret or reference from an agreed declaration, the controller
   defers that backend and keeps its applied scope. Already applied siblings keep
-  their successful status. New or changed siblings that depend on that backend
-  report `Pending`. Independent backends can still reconcile.
+  their successful `lastAppliedSpec`, but report `Pending` with a blocking reason
+  while that backend is deferred, even when their generation was previously
+  `Ready`. `observedGeneration` records the generation evaluated in that blocked
+  pass. They return to `Ready` after a successful reconciliation. New or changed
+  siblings that depend on that backend also report `Pending`. Independent
+  backends can still reconcile.
 - A failed Kubernetes catalog read, invalid restored status, or an unattributed
   startup backend failure prevents startup. A batch failure with several possible
   owners is logged without assigning its details to each object.
@@ -212,11 +229,12 @@ resources:
   `namespace/name` snapshot after the core reports successful reconciliation.
 - Status is written through the status subresource. Failed validation or
   backend reconciliation sets `phase: Error` and `observedGeneration` while
-  preserving the last successful `lastAppliedSpec`.
-- By default, the controller adds `<group>/data-access` before applying a resource.
-  During deletion, it removes that finalizer only after successful cleanup.
-  A repeated delete callback after the resource's applied snapshot has already
-  been removed is treated as a no-op.
+  preserving the last successful `lastAppliedSpec`. After a successful periodic
+  pass, a `Ready` status that already matches the listed resource's UID and
+  applied snapshot needs no per-resource status request.
+- When a resource is deleted, the controller attempts to reconcile the remaining
+  aggregate. A repeated delete callback is a no-op when the applied snapshot
+  has already been removed.
 - Shutdown stops accepting events, lets queued reconciliation work finish,
   stops the informer, and closes the Kubernetes client.
 
@@ -287,28 +305,24 @@ responsibilities.
 The opt-in `KubernetesArtifactKeeperLiveIntegrationTest` uses a real isolated
 Kubernetes API and Artifact Keeper 1.11.1. It covers named subjects/objects,
 mixed users and service accounts, arbitrary backend IDs, flat CIDRs, status
-persistence, updates and finalizer cleanup. A second scenario starts two
+persistence, updates and deletion cleanup. A second scenario starts two
 separate controller JVMs and verifies restart restores and reconciles applied
 state without rewriting already matching permissions. This is a graceful
 restart test, not a hard-kill test during reconciliation. Run it using the `kubernetes` Compose profile described
 in [INTEGRATION_TESTS.md](../INTEGRATION_TESTS.md).
 
-The real API lifecycle suite runs with finalizers enabled and disabled. An
-additional Kubernetes/Artifact Keeper scenario starts from a persisted deleting
-resource, disables finalizers and injects a cleanup failure. It verifies that
-the API completes deletion while the backend grants remain, making the opt-out
-tradeoff explicit rather than asserting that removal guarantees revocation.
+A Kubernetes/Artifact Keeper scenario starts from a deleting resource held by
+a legacy PACT finalizer and injects a cleanup failure. It checks that the API
+completes deletion while the backend grants remain.
 
 Repository recreation tests delete an AK repository, recreate its key with a
 new ID, delete the DataAccess and create the same Kubernetes name with a new
-UID. Both finalizer modes resolve grants to the replacement repository and
-remove old physical permission IDs. The enabled mode also covers deletion
-while the controller is stopped and cleanup on startup. Wait for Kubernetes
-deletion to finish before creating the same DataAccess name again.
+UID. They verify that grants use the replacement repository and that old
+physical permissions are removed. A separate startup case seeds a legacy
+finalizer to keep the deleting object's last applied snapshot available.
 
 Replacing one of two declarations with identical accesses leaves their
 aggregate unchanged and does not force backend reconciliation. A separate live
 test verifies this limit and repairs the recreated repository on controller
 startup. When periodic reconciliation is enabled, a separate live case repairs
-the same unchanged overlapping declarations without restart. Finalizer opt-out keeps cleanup best effort, including after missed
-events or controller downtime.
+the same unchanged overlapping declarations without restart.

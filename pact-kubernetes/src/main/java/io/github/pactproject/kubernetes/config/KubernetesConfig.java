@@ -2,7 +2,9 @@ package io.github.pactproject.kubernetes.config;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 
 public record KubernetesConfig(
         String group,
@@ -11,9 +13,10 @@ public record KubernetesConfig(
         long informerResyncMillis,
         long informerStartTimeoutSeconds,
         List<Long> statusRetryDelaysMillis,
-        boolean finalizersEnabled,
-        long reconciliationIntervalMillis)
+        long reconciliationIntervalMillis,
+        Optional<Set<String>> reconciliationBackends)
 {
+    public static final String RECONCILIATION_BACKENDS = "reconciliation-backends";
     private static final long DEFAULT_INFORMER_RESYNC_MILLIS = 5_000L;
     private static final long DEFAULT_INFORMER_START_TIMEOUT_SECONDS = 30L;
     private static final List<Long> DEFAULT_STATUS_RETRY_DELAYS_MILLIS =
@@ -26,8 +29,8 @@ public record KubernetesConfig(
                     "informer-resync-millis",
                     "informer-start-timeout-seconds",
                     "status-retry-delays-millis",
-                    "finalizers-enabled",
-                    "reconciliation-interval-millis"
+                    "reconciliation-interval-millis",
+                    RECONCILIATION_BACKENDS
             );
 
     public KubernetesConfig
@@ -39,6 +42,7 @@ public record KubernetesConfig(
         if (reconciliationIntervalMillis < 0) {
             throw new IllegalArgumentException("Kubernetes config 'reconciliation-interval-millis' must be zero or positive");
         }
+        reconciliationBackends = reconciliationBackends.map(Set::copyOf);
         requirePositive(
                 informerStartTimeoutSeconds,
                 "informer-start-timeout-seconds"
@@ -53,12 +57,16 @@ public record KubernetesConfig(
     }
 
     public KubernetesConfig(
-            String group, String version, String plural,
-            long informerResyncMillis, long informerStartTimeoutSeconds,
-            List<Long> statusRetryDelaysMillis, boolean finalizersEnabled)
+            String group,
+            String version,
+            String plural,
+            long informerResyncMillis,
+            long informerStartTimeoutSeconds,
+            List<Long> statusRetryDelaysMillis,
+            long reconciliationIntervalMillis)
     {
-        this(group, version, plural, informerResyncMillis, informerStartTimeoutSeconds,
-                statusRetryDelaysMillis, finalizersEnabled, 0L);
+        this(group, version, plural, informerResyncMillis,
+                informerStartTimeoutSeconds, statusRetryDelaysMillis, reconciliationIntervalMillis, Optional.empty());
     }
 
     public KubernetesConfig(
@@ -70,7 +78,7 @@ public record KubernetesConfig(
             List<Long> statusRetryDelaysMillis)
     {
         this(group, version, plural, informerResyncMillis,
-                informerStartTimeoutSeconds, statusRetryDelaysMillis, true);
+                informerStartTimeoutSeconds, statusRetryDelaysMillis, 0L);
     }
 
     public KubernetesConfig(
@@ -136,9 +144,23 @@ public record KubernetesConfig(
                         "status-retry-delays-millis",
                         DEFAULT_STATUS_RETRY_DELAYS_MILLIS
                 ),
-                configuredBoolean(config, "finalizers-enabled", true),
-                configuredLong(config, "reconciliation-interval-millis", 0L)
+                configuredLong(config, "reconciliation-interval-millis", 0L),
+                Optional.ofNullable(config.get(RECONCILIATION_BACKENDS)).map(KubernetesConfig::parseBackendIds)
         );
+    }
+
+    private static Set<String> parseBackendIds(String value)
+    {
+        if (value.isBlank()) return Set.of();
+        var ids = new TreeSet<String>();
+        for (String token : value.split(",", -1)) {
+            String id = token.strip();
+            if (id.isEmpty() || !ids.add(id)) {
+                throw new IllegalArgumentException("Kubernetes config '" + RECONCILIATION_BACKENDS
+                        + "' must contain distinct, non-blank backend IDs");
+            }
+        }
+        return ids;
     }
 
     private static String configuredValue(
@@ -208,26 +230,6 @@ public record KubernetesConfig(
                     e
             );
         }
-    }
-
-    private static boolean configuredBoolean(
-            Map<String, String> config,
-            String key,
-            boolean defaultValue)
-    {
-        String value = config.get(key);
-        if (value == null) {
-            return defaultValue;
-        }
-        if (value.equalsIgnoreCase("true")) {
-            return true;
-        }
-        if (value.equalsIgnoreCase("false")) {
-            return false;
-        }
-        throw new IllegalArgumentException(
-                "Kubernetes config '" + key + "' must be true or false"
-        );
     }
 
     private static void requirePositive(long value, String key)

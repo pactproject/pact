@@ -4,12 +4,28 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class KubernetesConfigTest
 {
+    @Test
+    void parsesPeriodicBackendIdsAndDistinguishesOmittedFromEmpty()
+    {
+        assertEquals(Optional.empty(), KubernetesConfig.from(Map.of()).reconciliationBackends());
+        assertEquals(Optional.of(Set.of()), KubernetesConfig.from(Map.of(
+                "reconciliation-backends", "")).reconciliationBackends());
+        assertEquals(Optional.of(Set.of("orders-primary", "auditDb")), KubernetesConfig.from(Map.of(
+                "reconciliation-backends", "orders-primary, auditDb")).reconciliationBackends());
+        for (String value : List.of("a,a", "a,", ",b", "a,,b")) {
+            assertThrows(IllegalArgumentException.class, () -> KubernetesConfig.from(
+                    Map.of("reconciliation-backends", value)));
+        }
+    }
+
     @Test
     void periodicReconciliationIsOptInAndRejectsInvalidIntervals()
     {
@@ -21,19 +37,9 @@ class KubernetesConfigTest
         }
     }
     @Test
-    void finalizersAreEnabledByDefaultAndCanBeDisabled()
+    void rejectsRemovedFinalizerSetting()
     {
-        assertEquals(true, KubernetesConfig.from(Map.of()).finalizersEnabled());
-        assertEquals(true, KubernetesConfig.from(
-                Map.of("finalizers-enabled", "true")).finalizersEnabled());
-        assertEquals(false, KubernetesConfig.from(
-                Map.of("finalizers-enabled", "false")).finalizersEnabled());
-    }
-
-    @Test
-    void rejectsInvalidFinalizerSetting()
-    {
-        for (String value : List.of("", "yes", "0", "typo")) {
+        for (String value : List.of("true", "false")) {
             assertThrows(IllegalArgumentException.class,
                     () -> KubernetesConfig.from(Map.of("finalizers-enabled", value)));
         }

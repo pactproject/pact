@@ -9,4 +9,8 @@ public class RollbackException extends CoreException {
         super(message, cause);
     }
 
+    public RollbackException(String message, Throwable cause, String backendId) {
+        super(message, cause, backendId);
+    }
+
 }

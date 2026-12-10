@@ -1,10 +1,16 @@
 package io.github.pactproject.api;
 
 import io.github.pactproject.api.exception.BackendException;
+import java.util.Set;
 
 /** A prepared backend transition whose application and compensation are coordinated by core. */
 public interface BackendTransaction
 {
+    /** Canonical physical scopes for which this backend must be the sole writer. */
+    default Set<String> exclusiveWriteScopes() {
+        return Set.of();
+    }
+
     void apply() throws BackendException;
 
     /**

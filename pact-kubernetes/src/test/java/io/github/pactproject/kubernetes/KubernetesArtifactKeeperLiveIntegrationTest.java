@@ -20,8 +20,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -49,14 +47,13 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     @TempDir Path temp;
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void periodicReconciliationRepairsRecreatedRepositoryWithUnchangedOverlappingDataAccess(boolean finalizersEnabled) throws Exception {
+    @Test
+    void periodicReconciliationRepairsRecreatedRepositoryWithUnchangedOverlappingDataAccess() throws Exception {
         try (var fixture = new Fixture()) {
             var base = ArtifactKeeperControllerProcess.kubernetesConfig();
             var config = new io.github.pactproject.kubernetes.config.KubernetesConfig(
                     base.group(), base.version(), base.plural(), base.informerResyncMillis(),
-                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis(), finalizersEnabled, 500L);
+                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis(), 500L);
             var core = new PactCore(List.of(new ArtifactKeeperBackend("packages", fixture.ak)));
             try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), config)) {
                 provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
@@ -95,14 +92,13 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void recreatedRepositoryThenDeletedAndRecreatedDataAccessUsesNewUidsAndRevokesOldGrants(boolean finalizersEnabled) throws Exception {
+    @Test
+    void recreatedRepositoryThenDeletedAndRecreatedDataAccessUsesNewUidsAndRevokesOldGrants() throws Exception {
         try (var fixture = new Fixture()) {
             var base = ArtifactKeeperControllerProcess.kubernetesConfig();
             var config = new io.github.pactproject.kubernetes.config.KubernetesConfig(
                     base.group(), base.version(), base.plural(), base.informerResyncMillis(),
-                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis(), finalizersEnabled);
+                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis());
             var core = new PactCore(List.of(new ArtifactKeeperBackend("packages", fixture.ak)));
             try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), config)) {
                 provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
@@ -114,17 +110,14 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                 String oldRepositoryId = fixture.repositoryId, oldArtifactId = fixture.artifactId;
                 var oldPermissionIds = fixture.permissions().stream().map(ArtifactKeeperApiPermission::id)
                         .collect(Collectors.toSet());
-                assertEquals(finalizersEnabled, first.getMetadata().getFinalizers() != null
+                assertFalse(first.getMetadata().getFinalizers() != null
                         && first.getMetadata().getFinalizers().contains(base.group() + "/data-access"));
                 fixture.recreateRepository();
                 assertNotEquals(oldRepositoryId, fixture.repositoryId);
                 fixture.resources().withName(fixture.name).delete();
                 await(() -> fixture.resources().withName(fixture.name).get() == null, "deletion after repository recreation");
-                if (finalizersEnabled) {
-                    assertTrue(fixture.permissions().isEmpty(), "Enabled finalizer must finish cleanup before API deletion");
-                }
-                // With opt-out, recreate immediately after API deletion, without
-                // waiting for asynchronous backend cleanup of the old UID.
+                // Recreate immediately after API deletion, before waiting for
+                // asynchronous backend cleanup of the old UID.
                 fixture.createDataAccess(fixture.repository);
                 fixture.awaitReady();
                 var replacement = fixture.resources().withName(fixture.name).get();
@@ -155,6 +148,7 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             String oldRepositoryId = fixture.repositoryId;
             fixture.recreateRepository();
             assertNotEquals(oldRepositoryId, fixture.repositoryId);
+            fixture.addLegacyFinalizer(config.group());
             fixture.resources().withName(fixture.name).delete();
             var deleting = fixture.resources().withName(fixture.name).get();
             assertNotNull(deleting);
@@ -209,7 +203,55 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
     }
 
     @Test
-    void optOutReleasesDeletingResourceBeforeFailedStartupCleanupOnRealApi() throws Exception {
+    void projectSelectorsDiscoverNewProjectsMergeOverlapsAndRevokeOnlyRemovedMatches() throws Exception {
+        try (var fixture = new Fixture()) {
+            var base = ArtifactKeeperControllerProcess.kubernetesConfig();
+            var config = new io.github.pactproject.kubernetes.config.KubernetesConfig(
+                    base.group(), base.version(), base.plural(), base.informerResyncMillis(),
+                    base.informerStartTimeoutSeconds(), base.statusRetryDelaysMillis(), 500L);
+            var core = new PactCore(List.of(new ArtifactKeeperBackend("packages", fixture.ak)));
+            String prefix = "pact-it-project-selector-" + UUID.randomUUID();
+            String broad = fixture.name + "-broad";
+            String narrow = fixture.name + "-narrow";
+            String broadSelector = prefix + "-*";
+            String narrowSelector = prefix + "-?";
+            try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), config)) {
+                provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
+                fixture.createProjectSelectorDataAccess(broad, broadSelector, "read");
+                fixture.awaitReady(broad);
+                assertTrue(fixture.permissions().isEmpty(), "An unmatched project selector contributes no grants");
+
+                String firstId = fixture.createProject(prefix + "-a");
+                String secondId = fixture.createProject(prefix + "-long");
+                String unrelatedId = fixture.createProject("pact-it-unrelated-" + UUID.randomUUID());
+                await(() -> fixture.permissions().size() == 2, "periodic discovery of newly created projects");
+                assertEquals(Set.of(firstId, secondId), fixture.permissions().stream()
+                        .map(ArtifactKeeperApiPermission::targetId).collect(Collectors.toSet()));
+                assertTrue(fixture.permissions().stream().allMatch(p -> p.targetType().equals("project")
+                        && p.actions().equals(Set.of("read"))));
+
+                fixture.createProjectSelectorDataAccess(narrow, narrowSelector, "write");
+                fixture.awaitReady(narrow);
+                await(() -> fixture.permissions().size() == 2 && fixture.permissions().stream()
+                        .filter(p -> p.targetId().equals(firstId)).findFirst()
+                        .map(p -> p.actions().equals(Set.of("read", "write"))).orElse(false), "overlapping project selector aggregation");
+                assertEquals(Set.of("read"), fixture.permissions().stream().filter(p -> p.targetId().equals(secondId))
+                        .findFirst().orElseThrow().actions());
+                assertFalse(fixture.permissions().stream().anyMatch(p -> p.targetId().equals(unrelatedId)));
+
+                fixture.resources().withName(broad).delete();
+                await(() -> fixture.resources().withName(broad).get() == null, "remove the broad project declaration");
+                await(() -> fixture.permissions().size() == 1, "precise revoke for the project selected only by the removed declaration");
+                var retained = fixture.permissions().getFirst();
+                assertEquals(firstId, retained.targetId());
+                assertEquals(Set.of("write"), retained.actions());
+                fixture.deleteAndAwait(narrow);
+            }
+        }
+    }
+
+    @Test
+    void removesLegacyFinalizerBeforeFailedStartupCleanupOnRealApi() throws Exception {
         try (var fixture = new Fixture()) {
             var config = ArtifactKeeperControllerProcess.kubernetesConfig();
             var core = new PactCore(List.of(new ArtifactKeeperBackend("packages", fixture.ak)));
@@ -220,15 +262,13 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             }
             var grants = fixture.permissions();
             assertFalse(grants.isEmpty());
+            fixture.addLegacyFinalizer(config.group());
             fixture.resources().withName(fixture.name).delete();
             var deleting = fixture.resources().withName(fixture.name).get();
             assertNotNull(deleting);
             assertNotNull(deleting.getMetadata().getDeletionTimestamp());
             assertTrue(deleting.getMetadata().getFinalizers().contains(config.group() + "/data-access"));
-            var disabled = new io.github.pactproject.kubernetes.config.KubernetesConfig(
-                    config.group(), config.version(), config.plural(), config.informerResyncMillis(),
-                    config.informerStartTimeoutSeconds(), config.statusRetryDelaysMillis(), false);
-            try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), disabled)) {
+            try (var provider = new KubernetesStateProvider(new KubernetesClientBuilder().build(), config)) {
                 assertThrows(io.github.pactproject.api.exception.StateProviderException.class,
                         () -> provider.start(new io.github.pactproject.api.StateReconciler() {
                             @Override public void restoreAppliedState(PactState state) {
@@ -241,8 +281,8 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                                         "Synthetic cleanup outage", new java.io.IOException("Fixture backend unavailable"));
                             }
                         }));
-                await(() -> fixture.resources().withName(fixture.name).get() == null, "opt-out releases real API deletion");
-                assertEquals(grants, fixture.permissions(), "Opt-out cannot guarantee cleanup after backend failure");
+                await(() -> fixture.resources().withName(fixture.name).get() == null, "legacy finalizer removal releases real API deletion");
+                assertEquals(grants, fixture.permissions(), "Failed backend cleanup leaves the grants intact");
             }
         }
     }
@@ -433,6 +473,34 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             createDataAccess(repositorySelector, name);
         }
 
+        String createProject(String name) throws Exception {
+            String id = api("POST", "/api/v1/projects", Map.of("key", "pact-it-" + UUID.randomUUID(), "name", name))
+                    .path("id").asText();
+            cleanup.push("/api/v1/projects/" + id);
+            return id;
+        }
+
+        void createProjectSelectorDataAccess(String resourceName, String selector, String permission) {
+            String yaml = """
+                    apiVersion: %s/%s
+                    kind: DataAccess
+                    metadata:
+                      name: %s
+                      namespace: %s
+                    spec:
+                      resources:
+                        - packages:
+                            type: project
+                            name: '%s'
+                          access:
+                            - users: [%s]
+                              permissions: [%s]
+                              allowed_cidrs: [10.0.0.0/8]
+                    """.formatted(group, context.getVersion(), resourceName, namespace, selector, user, permission);
+            dataAccessNames.add(resourceName);
+            resources().resource(Serialization.unmarshal(yaml, GenericKubernetesResource.class)).create();
+        }
+
         void createDataAccess(String repositorySelector, String resourceName) {
             // Parse the public YAML shape, rather than constructing an already compiled PactState.
             String yaml = """
@@ -527,13 +595,19 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             }
         }
 
+        void addLegacyFinalizer(String group) {
+            var current = resources().withName(name).get();
+            current.getMetadata().setFinalizers(List.of(group + "/data-access"));
+            resources().resource(current).update();
+        }
+
         void deleteAndAwait() throws Exception {
             deleteAndAwait(name);
         }
 
         void deleteAndAwait(String resourceName) throws Exception {
             resources().withName(resourceName).delete();
-            await(() -> resources().withName(resourceName).get() == null, "DataAccess finalizer cleanup");
+            await(() -> resources().withName(resourceName).get() == null, "DataAccess API deletion");
             var inconsistent = new java.util.concurrent.atomic.AtomicReference<Exception>();
             try {
                 await(() -> {

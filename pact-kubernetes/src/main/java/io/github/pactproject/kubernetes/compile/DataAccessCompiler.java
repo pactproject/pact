@@ -34,18 +34,37 @@ public final class DataAccessCompiler
     public PactState compile(
             Iterable<? extends Map<String, ?>> dataAccessSpecs)
     {
+        return compile(dataAccessSpecs, Set.of());
+    }
+
+    public PactState compile(Iterable<? extends Map<String, ?>> dataAccessSpecs,
+            Set<String> currentSourceBackends)
+    {
+        return compile(dataAccessSpecs, currentSourceBackends, true);
+    }
+
+    public PactState compileAppliedSnapshot(Map<String, ?> spec, Set<String> currentSourceBackends)
+    {
+        // Legacy snapshots predate string-only validation for current-source targets.
+        return compile(List.of(spec), currentSourceBackends, false);
+    }
+
+    private PactState compile(Iterable<? extends Map<String, ?>> dataAccessSpecs,
+            Set<String> currentSourceBackends, boolean validateTargetTypes)
+    {
         Set<Access> accesses = new HashSet<>();
         Set<Identity> identities = new HashSet<>();
+        Set<Resource> scopes = new HashSet<>();
 
         for (Map<String, ?> spec : dataAccessSpecs) {
             accesses.addAll(
-                    compileDataAccess(spec)
+                    compileDataAccess(spec, currentSourceBackends, scopes, validateTargetTypes)
             );
             identities.addAll(compileIdentities(spec.get("identities")));
         }
 
         try {
-            return new PactState(accesses, identities);
+            return new PactState(accesses, identities, scopes);
         }
         catch (IllegalArgumentException e) {
             throw invalid(e.getMessage());
@@ -212,7 +231,8 @@ public final class DataAccessCompiler
     }
 
     private Set<Access> compileDataAccess(
-            Map<String, ?> spec)
+            Map<String, ?> spec, Set<String> currentSourceBackends, Set<Resource> scopes,
+            boolean validateTargetTypes)
     {
         Object resourcesValue = spec.get("resources");
 
@@ -232,7 +252,7 @@ public final class DataAccessCompiler
             }
 
             accesses.addAll(
-                    compileResource(resource)
+                    compileResource(resource, currentSourceBackends, scopes, validateTargetTypes)
             );
         }
 
@@ -240,7 +260,8 @@ public final class DataAccessCompiler
     }
 
     private Set<Access> compileResource(
-            Map<?, ?> resource)
+            Map<?, ?> resource, Set<String> currentSourceBackends, Set<Resource> scopes,
+            boolean validateTargetTypes)
     {
         Object accessValue = resource.get(ACCESS_FIELD);
 
@@ -251,11 +272,12 @@ public final class DataAccessCompiler
         }
 
         String backendId = findBackendId(resource);
+        boolean currentSource = currentSourceBackends.contains(backendId);
         List<Object> accessItemSnapshot = new ArrayList<>();
         accessItems.forEach(accessItemSnapshot::add);
 
         List<Map<String, String>> targets;
-        if (backendId.equals(REGISTRY_SERVICE)) {
+        if (backendId.equals(REGISTRY_SERVICE) && !currentSource) {
             Object targetValue = resource.get(backendId);
             if (!(targetValue instanceof Map<?, ?> registryTarget)) {
                 throw invalid(
@@ -276,13 +298,14 @@ public final class DataAccessCompiler
             }
         }
         else {
-            targets = parseTarget(resource.get(backendId));
+            targets = parseTarget(resource.get(backendId), currentSource && validateTargetTypes);
         }
 
         Set<Access> result = new HashSet<>();
 
         for (Map<String, String> target : targets) {
             Resource pactResource = new Resource(backendId, target);
+            Set<Access> targetAccesses = new HashSet<>();
             for (Object accessItem : accessItemSnapshot) {
                 if (!(accessItem instanceof Map<?, ?> access)) {
                     throw invalid(
@@ -290,13 +313,18 @@ public final class DataAccessCompiler
                     );
                 }
 
-                result.addAll(
+                targetAccesses.addAll(
                         compileAccess(
                                 pactResource,
-                                access
+                                access,
+                                currentSource
                         )
                 );
             }
+            if (currentSource && targetAccesses.isEmpty()) {
+                scopes.add(pactResource);
+            }
+            result.addAll(targetAccesses);
         }
 
         return result;
@@ -350,9 +378,10 @@ public final class DataAccessCompiler
 
     private Set<Access> compileAccess(
             Resource resource,
-            Map<?, ?> access)
+            Map<?, ?> access,
+            boolean currentSource)
     {
-        if (resource.backendId().equals(REGISTRY_SERVICE)) {
+        if (resource.backendId().equals(REGISTRY_SERVICE) && !currentSource) {
             return compileRegistryAccess(resource, access);
         }
 
@@ -523,6 +552,11 @@ public final class DataAccessCompiler
     private List<Map<String, String>> parseTarget(
             Object targetValue)
     {
+        return parseTarget(targetValue, false);
+    }
+
+    private List<Map<String, String>> parseTarget(Object targetValue, boolean stringsOnly)
+    {
         if (!(targetValue instanceof Map<?, ?> target)) {
             throw invalid(
                     "DataAccess service field must be an object"
@@ -538,7 +572,13 @@ public final class DataAccessCompiler
                 );
             }
 
-            targetFields.put(key, entry.getValue());
+            Object value = entry.getValue();
+            if (stringsOnly && !(value instanceof String)
+                    && !(value instanceof List<?> values && !values.isEmpty()
+                            && values.stream().allMatch(String.class::isInstance))) {
+                throw invalid("DataAccess target field '" + key + "' must contain strings");
+            }
+            targetFields.put(key, value);
         }
 
         return targetCombinations(targetFields);

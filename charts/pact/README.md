@@ -79,13 +79,18 @@ check its compatibility with your installed version.
 The chart creates a ConfigMap from `pact.stateProvider.config` and
 `pact.backends`. Periodic reconciliation is disabled by default (`"0"`). The
 example below enables a full current-state pass every five minutes, serially
-with resource events; informer resync is a separate setting.
+with resource events; informer resync is a separate setting. The optional
+`reconciliation-backends` key takes a comma-separated list of configured
+backend IDs. It selects which participating instances to force when their
+state is unchanged. Omit it to force all participating instances or set it to
+`""` to run periodic source reads and reconcile changes and retries only.
 
 ```yaml
 pact:
   stateProvider:
     config:
       reconciliation-interval-millis: "300000"
+      reconciliation-backends: "analytics-db"
       informer-resync-millis: "5000"
       informer-start-timeout-seconds: "30"
       status-retry-delays-millis: "100,200,400"
@@ -111,14 +116,10 @@ generated ConfigMap; inject them from Kubernetes Secrets using `extraEnv`.
 Unset references cause configuration loading to fail. Environment substitution
 is a PACT config-file feature and applies to all string values.
 
-Finalizers are enabled by default. To allow DataAccess deletion without waiting
-for backend cleanup, set `pact.stateProvider.config.finalizers-enabled: "false"`
-and restart the controller. It removes existing PACT finalizers, including on
-deleting resources, even if cleanup fails; other finalizers remain intact.
-Cleanup then depends on receiving and successfully processing delete events.
-Deleting resources while the controller is offline or restarting after a failed
-cleanup can leave external grants. See the
-[provider lifecycle and migration details](../../pact-kubernetes/README.md#configuration).
+DataAccess deletion proceeds independently of backend reconciliation. Deleting
+a resource while the controller is offline or restarting after failed cleanup
+can leave external grants. See the
+[provider lifecycle](../../pact-kubernetes/README.md#configuration).
 
 ## Backend CA certificates and init containers
 

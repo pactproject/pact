@@ -5,6 +5,8 @@ import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.BackendTransaction;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
+import io.github.pactproject.api.Resource;
+import io.github.pactproject.api.WriteScopeVerifier;
 import io.github.pactproject.api.exception.BackendException;
 import io.github.pactproject.core.exception.ApplyException;
 import io.github.pactproject.core.exception.BackendNotFoundException;
@@ -59,14 +61,73 @@ public final class PactCore implements AutoCloseable {
     /** Reconcile the available scope while preserving agreement and recovery for deferred backends. */
     public synchronized void reconcile(PactState desiredState, Set<String> deferredBackends, boolean force)
             throws CoreException {
+        reconcile(desiredState, deferredBackends, force, () -> {});
+    }
+
+    public Set<String> currentSourceBackends() {
+        return backends.values().stream().filter(Backend::requiresCurrentSource)
+                .map(Backend::id).collect(Collectors.toUnmodifiableSet());
+    }
+
+    public Set<String> configuredBackendIds() {
+        return backends.keySet();
+    }
+
+    public Map<String, String> appliedStateFormats() {
+        var formats = new HashMap<String, String>();
+        backends.forEach((id, backend) -> {
+            String format = backend.appliedStateFormat();
+            if (format != null) formats.put(id, format);
+        });
+        return Map.copyOf(formats);
+    }
+
+    public PactState restoreAppliedSnapshot(String backendId, PactState snapshot, String format) throws CoreException {
+        Backend backend = backends.get(backendId);
+        if (backend == null) throw new BackendNotFoundException(backendId);
+        var grouped = new HashMap<>(groupByBackend(snapshot));
+        if (!grouped.containsKey(backendId)) return snapshot;
+        try {
+            grouped.put(backendId, backend.restoreAppliedSnapshot(grouped.get(backendId), format));
+        } catch (BackendException failure) {
+            throw new ApplyException("Could not restore the applied snapshot", failure, backendId);
+        }
+
+        var accesses = new HashSet<Access>();
+        var identities = new HashSet<Identity>();
+        var scopes = new HashSet<Resource>();
+        grouped.values().forEach(state -> {
+            accesses.addAll(state.accesses());
+            identities.addAll(state.identities());
+            scopes.addAll(state.resourceScopes());
+        });
+        return new PactState(accesses, identities, scopes);
+    }
+
+    public synchronized void reconcile(PactState desiredState, Set<String> deferredBackends, boolean force,
+            WriteScopeVerifier verifier) throws CoreException {
+        reconcile(desiredState, deferredBackends, force, Set.of(), verifier);
+    }
+
+    public synchronized void reconcile(PactState desiredState, Set<String> deferredBackends, Set<String> forcedBackends,
+            WriteScopeVerifier verifier) throws CoreException {
+        for (String id : forcedBackends) {
+            if (!backends.containsKey(id)) throw new BackendNotFoundException(id);
+        }
+        reconcile(desiredState, deferredBackends, false, Set.copyOf(forcedBackends), verifier);
+    }
+
+    private void reconcile(PactState desiredState, Set<String> deferredBackends, boolean forceAll,
+            Set<String> forcedBackends, WriteScopeVerifier verifier) throws CoreException {
         if (closed) throw new IllegalStateException("PACT core is closed");
 
         String reconciliationId = UUID.randomUUID().toString();
         long started = System.nanoTime();
-        log.info("reconciliation={} phase=reconcile result=started desired_accesses={} desired_identities={} startup={} force={}",
-                reconciliationId, desiredState.accesses().size(), desiredState.identities().size(), !startupReconciled, force);
+        log.info("reconciliation={} phase=reconcile result=started desired_accesses={} desired_identities={} startup={} force={} forced_backends={}",
+                reconciliationId, desiredState.accesses().size(), desiredState.identities().size(), !startupReconciled,
+                forceAll || !forcedBackends.isEmpty(), new TreeSet<>(forcedBackends));
         try {
-            applyDesiredState(desiredState, deferredBackends, reconciliationId, force);
+            applyDesiredState(desiredState, deferredBackends, reconciliationId, forceAll, forcedBackends, verifier);
             log.info("reconciliation={} phase=reconcile result=completed duration_ms={}", reconciliationId, elapsedMillis(started));
         } catch (CoreException | RuntimeException e) {
             log.error("reconciliation={} phase=reconcile result=failed duration_ms={} recovery_backends={} error_type={}",
@@ -76,7 +137,7 @@ public final class PactCore implements AutoCloseable {
     }
 
     private void applyDesiredState(PactState desiredState, Set<String> deferredBackends,
-            String reconciliationId, boolean force) throws CoreException {
+            String reconciliationId, boolean forceAll, Set<String> forcedBackends, WriteScopeVerifier verifier) throws CoreException {
 
         reconciliationStarted = true;
         log.debug(
@@ -108,6 +169,7 @@ public final class PactCore implements AutoCloseable {
 
         var transactions =
                 new LinkedHashMap<String, BackendTransaction>();
+        var exclusiveScopeOwners = new HashMap<String, String>();
 
         for (var backendId : backendIds) {
             var previousState = previousByBackend
@@ -125,13 +187,15 @@ public final class PactCore implements AutoCloseable {
             try {
                 backend(backendId).validateIdentities(desiredStateForBackend.identities());
             } catch (BackendException e) {
-                throw new ApplyException("Failed to validate backend identities", e);
+                throw new ApplyException("Failed to validate backend identities", e, backendId);
             }
 
             // Restored declarations do not prove that a previous process completed
             // its writes. Reconcile every participating backend once after startup.
-            if (!force && startupReconciled && previousState.equals(desiredStateForBackend)
-                    && !recoveryStates.containsKey(backendId) && !deferredChecks.contains(backendId)) {
+            boolean unchanged = !forceAll && !forcedBackends.contains(backendId)
+                    && startupReconciled && previousState.equals(desiredStateForBackend)
+                    && !recoveryStates.containsKey(backendId) && !deferredChecks.contains(backendId);
+            if (unchanged && !backend(backendId).requiresCurrentSource()) {
                 log.debug(
                         "reconciliation={} backend={} phase=skip result=unchanged",
                         reconciliationId, backendId
@@ -143,16 +207,24 @@ public final class PactCore implements AutoCloseable {
                 log.debug("reconciliation={} backend={} phase=prepare previous_accesses={} desired_accesses={} recovery_states={}",
                         reconciliationId, backendId, previousState.accesses().size(), desiredStateForBackend.accesses().size(),
                         recoveryStates.getOrDefault(backendId, Set.of()).size());
-                transactions.put(
-                        backendId,
-                        phase(reconciliationId, backendId, "prepare", () -> backend(backendId).prepareTransaction(
+                var transaction = phase(reconciliationId, backendId, "prepare", () -> backend(backendId).prepareTransaction(
                                 previousState,
                                 desiredStateForBackend,
-                                recoveryStates.getOrDefault(backendId, Set.of())
-                        ))
-                );
+                                recoveryStates.getOrDefault(backendId, Set.of()),
+                                verifier
+                        ));
+                for (String scope : transaction.exclusiveWriteScopes()) {
+                    String owner = exclusiveScopeOwners.putIfAbsent(scope, backendId);
+                    if (owner != null) {
+                        throw new BackendException("Physical write scope overlaps between backends '"
+                                + owner + "' and '" + backendId + "'");
+                    }
+                }
+                if (!unchanged) {
+                    transactions.put(backendId, transaction);
+                }
             } catch (BackendException e) {
-                throw new ApplyException("Failed to prepare desired state", e);
+                throw new ApplyException("Failed to prepare desired state", e, backendId);
             }
         }
 
@@ -183,31 +255,37 @@ public final class PactCore implements AutoCloseable {
                 startedTransactions.put(backendId, entry.getValue());
                 phase(reconciliationId, backendId, "apply", () -> { entry.getValue().apply(); return null; });
             } catch (BackendException e) {
+                if (backend(backendId).requiresCurrentSource()) {
+                    deferredChecks.add(backendId);
+                }
                 log.warn(
                         "Failed to apply state to backend '{}', rolling back",
                         backendId,
                         e
                 );
-                rollback(startedTransactions, e, reconciliationId);
-                throw new ApplyException("Failed to apply desired state", e);
+                rollback(startedTransactions, e, backendId, reconciliationId);
+                throw new ApplyException("Failed to apply desired state", e, backendId);
             }
         }
 
         var agreedAccesses = new HashSet<Access>();
         var agreedIdentities = new HashSet<Identity>();
+        var agreedScopes = new HashSet<Resource>();
         desiredByBackend.forEach((id, state) -> {
             if (!deferredBackends.contains(id)) {
                 agreedAccesses.addAll(state.accesses());
                 agreedIdentities.addAll(state.identities());
+                agreedScopes.addAll(state.resourceScopes());
             }
         });
         previousByBackend.forEach((id, state) -> {
             if (deferredBackends.contains(id)) {
                 agreedAccesses.addAll(state.accesses());
                 agreedIdentities.addAll(state.identities());
+                agreedScopes.addAll(state.resourceScopes());
             }
         });
-        appliedState = new PactState(agreedAccesses, agreedIdentities).withoutSecrets();
+        appliedState = new PactState(agreedAccesses, agreedIdentities, agreedScopes).withoutSecrets();
         startupReconciled = true;
         startedTransactions.keySet().forEach(recoveryStates::remove);
         startedTransactions.keySet().forEach(deferredChecks::remove);
@@ -252,6 +330,12 @@ public final class PactCore implements AutoCloseable {
     private void validateBackends(PactState desiredState)
             throws BackendNotFoundException {
 
+        for (var scope : desiredState.resourceScopes()) {
+            if (!backends.containsKey(scope.backendId())) {
+                throw new BackendNotFoundException(scope.backendId());
+            }
+        }
+
         for (var access : desiredState.accesses()) {
             var backendId = access.resource().backendId();
 
@@ -279,6 +363,7 @@ public final class PactCore implements AutoCloseable {
     private void rollback(
             Map<String, BackendTransaction> transactions,
             BackendException applyException,
+            String failedBackendId,
             String reconciliationId
     ) throws RollbackException {
 
@@ -327,7 +412,8 @@ public final class PactCore implements AutoCloseable {
                 if (rollbackException == null) {
                     rollbackException = new RollbackException(
                             "Failed to rollback desired state",
-                            e
+                            e,
+                            failedBackendId
                     );
                 } else {
                     rollbackException.addSuppressed(e);
@@ -378,6 +464,11 @@ public final class PactCore implements AutoCloseable {
     ) {
         var groupedAccesses = new LinkedHashMap<String, Set<Access>>();
         var groupedIdentities = new LinkedHashMap<String, Set<Identity>>();
+        var groupedScopes = new LinkedHashMap<String, Set<Resource>>();
+
+        for (var scope : state.resourceScopes()) {
+            groupedScopes.computeIfAbsent(scope.backendId(), _ -> new HashSet<>()).add(scope);
+        }
 
         for (var access : state.accesses()) {
             var backendId = access.resource().backendId();
@@ -398,13 +489,15 @@ public final class PactCore implements AutoCloseable {
         var backendIds = new HashSet<String>();
         backendIds.addAll(groupedAccesses.keySet());
         backendIds.addAll(groupedIdentities.keySet());
+        backendIds.addAll(groupedScopes.keySet());
         var result = new LinkedHashMap<String, PactState>();
         for (var backendId : backendIds) {
             result.put(
                     backendId,
                     new PactState(
                             groupedAccesses.getOrDefault(backendId, Set.of()),
-                            groupedIdentities.getOrDefault(backendId, Set.of())
+                            groupedIdentities.getOrDefault(backendId, Set.of()),
+                            groupedScopes.getOrDefault(backendId, Set.of())
                     )
             );
         }

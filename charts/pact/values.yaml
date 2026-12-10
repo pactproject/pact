@@ -45,8 +45,9 @@ secretAccess:
 pact:
   stateProvider:
     config:
-      finalizers-enabled: "true"
       reconciliation-interval-millis: "0"
+      # Optional comma-separated backend IDs to force when their state is unchanged.
+      # reconciliation-backends: "analytics-db"
       informer-resync-millis: "5000"
       informer-start-timeout-seconds: "30"
       status-retry-delays-millis: "100,200,400"

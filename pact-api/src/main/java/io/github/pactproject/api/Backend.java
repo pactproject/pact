@@ -11,6 +11,29 @@ public interface Backend extends AutoCloseable {
 
     String id();
 
+    /** Requires a complete current source and its revalidation before writes. */
+    default boolean requiresCurrentSource() {
+        return false;
+    }
+
+    /** Version of the backend's declaration semantics in persisted applied snapshots. */
+    default String appliedStateFormat() {
+        return null;
+    }
+
+    /** Read-only conversion of persisted declarations to current backend semantics. */
+    default PactState restoreAppliedSnapshot(PactState snapshot, String format) throws BackendException {
+        if (!java.util.Objects.equals(appliedStateFormat(), format)) {
+            throw new BackendException("Unsupported applied snapshot format for backend '" + id() + "'");
+        }
+        return snapshot;
+    }
+
+    default BackendTransaction prepareTransaction(PactState previousState, PactState desiredState,
+            Set<PactState> recoveryStates, WriteScopeVerifier verifier) throws BackendException {
+        return prepareTransaction(previousState, desiredState, recoveryStates);
+    }
+
     void apply(PactState state) throws BackendException;
 
     /** Read-only capability validation. Identity support must be explicitly implemented. */

@@ -25,9 +25,12 @@ import io.github.pactproject.core.PactCore;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
 import io.github.pactproject.kubernetes.config.KubernetesConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.time.Duration;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -52,6 +55,79 @@ class KubernetesStateProviderTest
                     .build();
 
     private KubernetesClient kubernetesClient;
+
+    @TempDir
+    private Path tempDir;
+
+    @Test
+    void previewsClusterAggregateWithReplacementAndDeletionWithoutWriting() throws Exception {
+        createDataAccess("default", "replace-me", registrySpec("alice", "read", "repository-old"));
+        createDataAccess("other", "delete-me", registrySpec("bob", "write", "repository-b"));
+        Path replacement = tempDir.resolve("replacement.yaml");
+        Files.writeString(replacement, """
+                apiVersion: com.example.ru/v1
+                kind: DataAccess
+                metadata:
+                  namespace: default
+                  name: replace-me
+                spec:
+                  resources:
+                    - registry:
+                        name: repository-new
+                      access:
+                        - users: [carol]
+                          permissions: [read]
+                """);
+
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
+            var preview = provider.preview(List.of(replacement), List.of("other/delete-me"));
+            assertEquals(2, preview.current().accesses().size());
+            assertEquals(1, preview.proposed().accesses().size());
+            var access = preview.proposed().accesses().iterator().next();
+            assertEquals("carol", access.principal());
+            assertEquals("repository-new", access.resource().target().get("repository"));
+            var resources = kubernetesClient.genericKubernetesResources(DATA_ACCESS).inAnyNamespace().list().getItems();
+            assertEquals(2, resources.size());
+            assertEquals(registrySpec("alice", "read", "repository-old"),
+                resources.stream().filter(resource -> resource.getMetadata().getName().equals("replace-me"))
+                        .findFirst().orElseThrow().getAdditionalProperties().get("spec"));
+            assertEquals(registrySpec("bob", "write", "repository-b"),
+                resources.stream().filter(resource -> resource.getMetadata().getName().equals("delete-me"))
+                        .findFirst().orElseThrow().getAdditionalProperties().get("spec"));
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedPreviewManifestKindsAndTopLevelFields() throws Exception {
+        Path wrongKind = tempDir.resolve("wrong-kind.yaml");
+        Files.writeString(wrongKind, """
+                apiVersion: com.example.ru/v1
+                kind: ConfigMap
+                metadata:
+                  namespace: default
+                  name: not-a-dataaccess
+                spec:
+                  resources: []
+                """);
+        Path unsupportedField = tempDir.resolve("unsupported-field.yaml");
+        Files.writeString(unsupportedField, """
+                apiVersion: com.example.ru/v1
+                kind: DataAccess
+                metadata:
+                  namespace: default
+                  name: has-status
+                spec:
+                  resources: []
+                status:
+                  lastAppliedSpec: {}
+                """);
+
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
+            assertThrows(StateProviderException.class, () -> provider.preview(List.of(wrongKind), List.of()));
+            assertThrows(StateProviderException.class, () -> provider.preview(List.of(unsupportedField), List.of()));
+            assertTrue(kubernetesClient.genericKubernetesResources(DATA_ACCESS).inAnyNamespace().list().getItems().isEmpty());
+        }
+    }
 
     @Test
     void loadsDataAccessResources() throws StateProviderException {
@@ -186,7 +262,7 @@ class KubernetesStateProviderTest
 
         GenericKubernetesResource updated =
                 awaitDataAccess("default", "watched", resource ->
-                        hasFinalizer(resource)
+                        !hasFinalizer(resource)
                                 && statusPhase(resource).equals("Ready"));
 
         awaitAppliedStateCount(reconciler, 1);
@@ -248,9 +324,9 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void startupIsolatesMissingRepositoryAndRetainsItsLastSuccessfulAccess() throws Exception {
+    void startupIsolatesMissingPrincipalAndRetainsItsLastSuccessfulAccess() throws Exception {
         var previous = registrySpec("bob", "read");
-        var bad = dataAccess("default", "bad", registrySpec("bob", "write", "missing"));
+        var bad = dataAccess("default", "bad", registrySpec("missing", "write"));
         bad.setAdditionalProperty("status", Map.of("lastAppliedSpec", previous));
         kubernetesClient.genericKubernetesResources(DATA_ACCESS).inNamespace("default").resource(bad).create();
         createDataAccess("default", "good", registrySpec("alice", "write"));
@@ -260,7 +336,7 @@ class KubernetesStateProviderTest
             provider.start(new ArtifactKeeperControllerProcess.CoreReconciler(core));
             var failed = awaitDataAccess("default", "bad", resource -> statusPhase(resource).equals("Error"));
             var ready = awaitDataAccess("default", "good", resource -> statusPhase(resource).equals("Ready"));
-            assertTrue(status(failed).get("lastError").toString().contains("repository not found: missing"));
+            assertTrue(status(failed).get("lastError").toString().contains("user not found: missing"));
             assertEquals(previous, status(failed).get("lastAppliedSpec"));
             assertNull(status(ready).get("lastError"));
             assertEquals(Set.of(Set.of("read"), Set.of("write")), client.getPermissions().stream()
@@ -335,10 +411,11 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void startupApplyFailureKeepsLastSuccessfulStatusAndFinalizer() throws Exception {
+    void startupApplyFailureKeepsLastSuccessfulStatusAndRemovesLegacyFinalizer() throws Exception {
         var previous = registrySpec("alice", "read");
         var current = registrySpec("alice", "write");
         var resource = dataAccess("default", "startup-failure", current);
+        resource.getMetadata().setFinalizers(List.of("com.example.ru/data-access", "other.example/cleanup"));
         resource.setAdditionalProperty("status", Map.of(
                 "phase", "Applying", "observedGeneration", 1, "lastAppliedSpec", previous));
         kubernetesClient.genericKubernetesResources(DATA_ACCESS)
@@ -351,7 +428,7 @@ class KubernetesStateProviderTest
             var retained = kubernetesClient.genericKubernetesResources(DATA_ACCESS)
                     .inNamespace("default").withName("startup-failure").get();
             assertEquals(previous, status(retained).get("lastAppliedSpec"));
-            assertTrue(hasFinalizer(retained));
+            assertEquals(List.of("other.example/cleanup"), retained.getMetadata().getFinalizers());
         }
     }
 
@@ -382,7 +459,7 @@ class KubernetesStateProviderTest
 
         provider.start(reconciler);
         awaitDataAccess("default", "restored", candidate ->
-                hasFinalizer(candidate)
+                !hasFinalizer(candidate)
                         && statusPhase(candidate).equals("Ready"));
 
         awaitAppliedStateCount(reconciler, 1);
@@ -677,7 +754,7 @@ class KubernetesStateProviderTest
 
         GenericKubernetesResource resource =
                 awaitDataAccess("default", "invalid-registry", candidate ->
-                        hasFinalizer(candidate)
+                        !hasFinalizer(candidate)
                                 && statusPhase(candidate).equals("Error"));
 
         assertTrue(reconciler.appliedStates.isEmpty());
@@ -735,7 +812,7 @@ class KubernetesStateProviderTest
                 registrySpec("alice", "read")
         );
         awaitDataAccess("default", "deleting", candidate ->
-                hasFinalizer(candidate)
+                !hasFinalizer(candidate)
                         && statusPhase(candidate).equals("Ready"));
 
         kubernetesClient.genericKubernetesResources(DATA_ACCESS)
@@ -753,13 +830,12 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void disabledFinalizersStillReconcileStartupAndDeleteWithSharedAccess() throws Exception
+    void reconcilesStartupAndDeleteWithSharedAccessWithoutFinalizers() throws Exception
     {
         var spec = registrySpec("alice", "read");
         createDataAccess("default", "first", spec);
         var reconciler = new RecordingReconciler();
-        try (var provider = new KubernetesStateProvider(kubernetesClient,
-                KubernetesConfig.from(Map.of("finalizers-enabled", "false")))) {
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
             provider.start(reconciler);
             var first = awaitDataAccess("default", "first",
                     resource -> statusPhase(resource).equals("Ready"));
@@ -785,7 +861,7 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void disablingFinalizersReleasesExistingOnesBeforeFailedStartupCleanup() throws Exception
+    void removesLegacyFinalizerBeforeFailedStartupCleanup() throws Exception
     {
         var spec = registrySpec("alice", "read");
         var resource = dataAccess("default", "stuck", spec);
@@ -802,8 +878,7 @@ class KubernetesStateProviderTest
         var reconciler = new RecordingReconciler();
         reconciler.failure = new StateReconciliationException("Backend unavailable",
                 new BackendOperationException("Synthetic cleanup failure"));
-        try (var provider = new KubernetesStateProvider(kubernetesClient,
-                KubernetesConfig.from(Map.of("finalizers-enabled", "false")))) {
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
             assertThrows(StateProviderException.class, () -> provider.start(reconciler));
             var retained = kubernetesClient.genericKubernetesResources(DATA_ACCESS)
                     .inNamespace("default").withName("stuck").get();
@@ -815,11 +890,10 @@ class KubernetesStateProviderTest
     }
 
     @Test
-    void disabledFinalizersRemoveExistingMarkerOnAddAndBeforeFailedDeleteCleanup() throws Exception
+    void removesLegacyFinalizerOnAddAndBeforeFailedDeleteCleanup() throws Exception
     {
         var reconciler = new RecordingReconciler();
-        try (var provider = new KubernetesStateProvider(kubernetesClient,
-                KubernetesConfig.from(Map.of("finalizers-enabled", "false")))) {
+        try (var provider = new KubernetesStateProvider(kubernetesClient)) {
             provider.start(reconciler);
             var resource = dataAccess("default", "existing-marker", registrySpec("alice", "read"));
             resource.getMetadata().setFinalizers(List.of(

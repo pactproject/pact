@@ -43,7 +43,8 @@ only in core memory and is lost on restart. After startup, the first successful
 reconciliation reapplies the current declaration to every backend represented
 in current or restored state, even when those declarations are equal. Unused
 configured backends are not sent an empty state. Later unchanged backend states
-are skipped unless Kubernetes periodic reconciliation is enabled. Startup repair
+are skipped unless Kubernetes periodic reconciliation forces them. Its optional
+`reconciliation-backends` setting selects which instance IDs to force. Startup repair
 is limited to scopes recoverable from current/restored declarations and backend
 configuration; it cannot recover an attempted scope known only to the lost process.
 
