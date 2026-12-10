@@ -1,0 +1,53 @@
+{{- if .Values.monitoring.dataAccessErrorAlert.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "pact.fullname" . }}-dataaccess-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pact.labels" . | nindent 4 }}
+data:
+  custom-resource-state.yaml: |
+    kind: CustomResourceStateMetrics
+    spec:
+      resources:
+        - groupVersionKind:
+            group: {{ .Values.dataAccess.group | quote }}
+            version: {{ .Values.dataAccess.version | quote }}
+            kind: DataAccess
+          labelsFromPath:
+            name: [metadata, name]
+            namespace: [metadata, namespace]
+          metrics:
+            - name: status_phase
+              help: DataAccess status phase
+              each:
+                type: StateSet
+                stateSet:
+                  labelName: phase
+                  path: [status, phase]
+                  list: [Error, Ready, Pending]
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "pact.fullname" . }}-dataaccess-errors
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pact.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.dataAccessErrorAlert.ruleLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: pact.dataaccess
+      rules:
+        - alert: PactDataAccessError
+          expr: kube_customresource_status_phase{customresource_group={{ .Values.dataAccess.group | quote }},customresource_version={{ .Values.dataAccess.version | quote }},customresource_kind="DataAccess",phase="Error"} == 1
+          for: {{ .Values.monitoring.dataAccessErrorAlert.for }}
+          labels:
+            severity: {{ .Values.monitoring.dataAccessErrorAlert.severity | quote }}
+          annotations:
+            summary: 'PACT DataAccess {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.name }}" }} is in Error phase'
+            description: 'DataAccess {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.name }}" }} has status.phase=Error.'
+{{- end }}

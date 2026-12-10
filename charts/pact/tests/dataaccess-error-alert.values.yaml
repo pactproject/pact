@@ -1,0 +1,11 @@
+dataAccess:
+  group: example.test.io
+  version: v1
+
+monitoring:
+  dataAccessErrorAlert:
+    enabled: true
+    severity: critical
+    for: 2m
+    ruleLabels:
+      release: monitoring-stack

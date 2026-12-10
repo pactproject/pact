@@ -39,6 +39,41 @@ The chart gives the controller cluster-wide access to the configured
 `DataAccess` resource (`get`, `list`, `watch`, `patch`) and its status
 subresource (`patch`). This is separate from Secret access.
 
+## DataAccess Error alert
+
+An optional Prometheus Operator rule alerts when a `DataAccess` has
+`status.phase: Error`. Enable it with:
+
+```yaml
+monitoring:
+  dataAccessErrorAlert:
+    enabled: true
+    severity: warning
+    for: 5m
+    ruleLabels:
+      release: kube-prometheus-stack
+```
+
+When enabled, the chart installs a `PrometheusRule` and a ConfigMap named
+`<release>-pact-dataaccess-metrics` (subject to name overrides). The rule
+requires the Prometheus Operator CRD and a Prometheus instance selecting its
+labels; set `ruleLabels` to match that instance's `ruleSelector`.
+
+The ConfigMap contains kube-state-metrics Custom Resource State configuration
+for the chart's configured DataAccess group and version. Supply
+`custom-resource-state.yaml` to your existing kube-state-metrics process with
+`--custom-resource-state-config-file` and configure its RBAC to list and watch
+the DataAccess CRD and resources. Do not enable `--custom-resource-state-only`
+unless you intend to disable kube-state-metrics' other resource metrics. PACT
+does not expose a metrics endpoint; kube-state-metrics is the metric source.
+
+The generated `kube_customresource_status_phase` StateSet has `phase="Error"`
+equal to 1 only while the resource is in Error. When it becomes Ready (or
+another configured phase), Error becomes 0; when the resource is deleted, its
+series disappears. Both cases clear the alert after Prometheus observes the
+change. Kube-state-metrics Custom Resource State is feature-frozen upstream;
+check its compatibility with your installed version.
+
 ## PACT configuration
 
 The chart creates a ConfigMap from `pact.stateProvider.config` and

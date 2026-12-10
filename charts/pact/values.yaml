@@ -13,6 +13,15 @@ dataAccess:
   plural: dataaccesses
   singular: dataaccess
 
+# Optional Prometheus alert for DataAccess resources with status.phase=Error.
+# The generated KSM config must be supplied to an existing kube-state-metrics.
+monitoring:
+  dataAccessErrorAlert:
+    enabled: false
+    ruleLabels: {}
+    severity: warning
+    for: 5m
+
 serviceAccount:
   create: true
   name: ""
