@@ -176,4 +176,3 @@ SELECT * FROM public.dblink('app_link', 'SELECT current_user::text')
 `status.phase`, `status.lastAppliedSpec`, события и SQLSTATE. Удобный
 диагностический порядок: локальный `CONNECT`, schema/function, wrapper/server,
 затем удалённые `CONNECT`, schema и table.
-
