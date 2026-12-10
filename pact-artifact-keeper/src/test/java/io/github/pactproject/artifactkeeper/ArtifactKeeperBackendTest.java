@@ -48,7 +48,8 @@ class ArtifactKeeperBackendTest {
         var registry = new ArtifactKeeperBackend("z-registry", client);
         var desired = new PactState(Set.of(
                 new Access("alice", new Resource("a-first", Map.of("table", "events")), Map.of()),
-                new Access("alice", new Resource("z-registry", Map.of("repository", "missing")),
+                new Access("alice", new Resource("z-registry", Map.of("type", "repository",
+                        "id", "44444444-4444-4444-4444-444444444444")),
                         Map.of("actions", Value.set(Set.of(Value.string("read")))))
         ));
         var core = new io.github.pactproject.core.PactCore(List.of(registry, first));
@@ -345,7 +346,7 @@ class ArtifactKeeperBackendTest {
     }
 
     @Test
-    void throwsValidationExceptionForMissingRepository()
+    void throwsValidationExceptionForMissingExplicitRepositoryId()
             throws Exception {
 
         FakeArtifactKeeperClient client =
@@ -365,7 +366,8 @@ class ArtifactKeeperBackendTest {
                                 state(
                                         access(
                                                 "alice",
-                                                "repository-a",
+                                                new Resource("ak", Map.of("type", "repository",
+                                                        "id", "44444444-4444-4444-4444-444444444444")),
                                                 Set.of("read")
                                         )
                                 )
@@ -624,7 +626,8 @@ class ArtifactKeeperBackendTest {
         assertThrows(ValidationException.class, () -> backend.apply(
                 state(access("missing-human", REPOSITORY.name(), Set.of("read")))));
         assertThrows(ValidationException.class, () -> backend.apply(
-                state(access("svc-build", "missing-repo", Set.of("read")))));
+                typedState("svc-build", "service_account", "repository",
+                        "11111111-1111-1111-1111-111111111111", Set.of("read"), Map.of())));
         assertEquals(List.of(existing), client.getPermissions());
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createServiceAccountCalls());
@@ -782,5 +785,10 @@ class ArtifactKeeperBackendTest {
                         )
                 )
         );
+    }
+
+    private static Access access(String principal, Resource resource, Set<String> actions) {
+        return new Access(principal, resource, Map.of("actions", Value.set(actions.stream()
+                .map(Value::string).collect(java.util.stream.Collectors.toSet()))));
     }
 }

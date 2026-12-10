@@ -1,6 +1,7 @@
 package io.github.pactproject.artifactkeeper.sync;
 
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiNamedObject;
+import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiRepository;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperClient;
 import io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException;
 import io.github.pactproject.artifactkeeper.model.ArtifactKeeperPermission;
@@ -10,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /** Read-only resolution, scoped to one reconciliation; no catalog is cached across applies. */
 public final class ArtifactKeeperReferenceResolver {
@@ -28,7 +30,6 @@ public final class ArtifactKeeperReferenceResolver {
             throws ArtifactKeeperClientException {
         var resolved = new ArrayList<ArtifactKeeperPermission>();
         for (var permission : desired) {
-            String target = resolveTarget(permission);
             String principal = permission.principal();
             String principalType = permission.principalType();
             if (principalType.equals("group")) {
@@ -48,22 +49,29 @@ public final class ArtifactKeeperReferenceResolver {
                     principalType = "service_account";
                 }
             }
-            resolved.add(new ArtifactKeeperPermission(permission.targetType(), target,
-                    true, principalType, principal,
-                    permission.actions(), permission.conditions()));
+            for (String target : resolveTargets(permission)) {
+                resolved.add(new ArtifactKeeperPermission(permission.targetType(), target,
+                        true, principalType, principal,
+                        permission.actions(), permission.conditions()));
+            }
         }
         return ArtifactKeeperCompiler.merge(resolved);
     }
 
-    private String resolveTarget(ArtifactKeeperPermission permission) throws ArtifactKeeperClientException {
+    private List<String> resolveTargets(ArtifactKeeperPermission permission) throws ArtifactKeeperClientException {
         String target = permission.target();
         if (permission.targetType().equals("repository")) {
-            return (permission.targetById() ? state.repositoryById(target) : state.repositoryByName(target)).id();
+            if (permission.targetById()) return List.of(state.repositoryById(target).id());
+            return select(state.repositories(), "repository", target, ArtifactKeeperApiRepository::id,
+                    ArtifactKeeperApiRepository::name, ArtifactKeeperApiRepository::displayName);
         }
-        if (permission.targetById()) return target;
-        return switch (permission.targetType()) {
+        if (permission.targetById()) return List.of(target);
+        if (permission.targetType().equals("project")) {
+            return select(projects(), "project", target, ArtifactKeeperApiNamedObject::id,
+                    ArtifactKeeperApiNamedObject::key, ArtifactKeeperApiNamedObject::name);
+        }
+        String resolved = switch (permission.targetType()) {
             case "group" -> named(groups(), "group", target);
-            case "project" -> named(projects(), "project", target);
             case "artifact" -> {
                 var repository = state.repositoryByName(permission.targetRepository());
                 var key = new ArtifactKey(repository.name(), target, permission.targetVersion());
@@ -76,6 +84,7 @@ public final class ArtifactKeeperReferenceResolver {
             }
             default -> throw new IllegalArgumentException("Cannot resolve Artifact Keeper target type by name: " + permission.targetType());
         };
+        return List.of(resolved);
     }
 
     private List<ArtifactKeeperApiNamedObject> groups() throws ArtifactKeeperClientException {
@@ -93,6 +102,21 @@ public final class ArtifactKeeperReferenceResolver {
         if (matches.isEmpty()) throw new IllegalArgumentException("Artifact Keeper " + kind + " not found: " + name);
         if (matches.size() != 1) throw new IllegalArgumentException("Ambiguous Artifact Keeper " + kind + " name: " + name + "; use an ID");
         return matches.getFirst().id();
+    }
+
+    private static <T> List<String> select(List<T> catalog, String kind, String reference,
+            Function<T, String> id, Function<T, String> key, Function<T, String> name) {
+        var selector = NameSelector.parse(kind, reference);
+        var matches = catalog.stream()
+                .filter(object -> selector.matches(key.apply(object)) || selector.matches(name.apply(object)))
+                .map(id)
+                .sorted()
+                .toList();
+        if (!selector.isPattern() && matches.size() > 1) {
+            throw new IllegalArgumentException("Ambiguous Artifact Keeper " + kind + " name: "
+                    + selector.exact() + "; use an ID");
+        }
+        return matches;
     }
 
     private static boolean isUuid(String reference) {

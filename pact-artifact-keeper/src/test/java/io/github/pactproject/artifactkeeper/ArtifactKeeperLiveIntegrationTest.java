@@ -173,6 +173,16 @@ class ArtifactKeeperLiveIntegrationTest {
         var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
         String path = "org/app.jar";
         try {
+            var repositoryId = repositoryId(client, repository);
+            String repositorySelector = repository.substring(0, repository.length() - 1) + "?";
+            backend.apply(namedState(required("PACT_IT_ARTIFACT_KEEPER_USER"), "user",
+                    Map.of("type", "repository", "name", repositorySelector)));
+            var selectedGrants = client.getPermissions();
+            assertTrue(selectedGrants.stream().anyMatch(grant -> grant.targetType().equals("repository")
+                    && grant.targetId().equals(repositoryId)));
+            backend.apply(PactState.empty());
+            assertTrue(client.getPermissions().isEmpty());
+
             String artifactId = apiJson(config, "PUT", "/api/v1/repositories/" + repository + "/artifacts/" + path,
                     MAPPER.valueToTree(Map.of("fixture", "artifact-by-path"))).path("id").asText();
             var desired = namedState(required("PACT_IT_ARTIFACT_KEEPER_USER"), "user",

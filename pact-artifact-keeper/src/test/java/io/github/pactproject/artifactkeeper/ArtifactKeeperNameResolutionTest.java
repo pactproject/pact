@@ -8,6 +8,7 @@ import io.github.pactproject.api.exception.InvalidAccessException;
 import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.artifactkeeper.api.*;
+import io.github.pactproject.artifactkeeper.sync.ArtifactKeeperCompiler;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -24,7 +25,7 @@ class ArtifactKeeperNameResolutionTest {
     private static final ArtifactKeeperApiRepository REPO = new ArtifactKeeperApiRepository("repo-1", "repo-a", "Repository A");
 
     @Test
-    void repositoryRenameKeepsIdBoundGrantAndInvalidatesOldNameWithoutWrites() throws Exception {
+    void repositoryRenameKeepsIdBoundGrantAndAnUnmatchedOldNameCanBePrepared() throws Exception {
         var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
                 new ArtifactKeeperApiRepository(TARGET, "repo-a", "Repository A")), List.of());
         var backend = backend(client);
@@ -32,7 +33,7 @@ class ArtifactKeeperNameResolutionTest {
         backend.apply(previous);
         var grant = client.getPermissions().getFirst();
         client.repositories(List.of(new ArtifactKeeperApiRepository(TARGET, "renamed", "Renamed repository")));
-        assertThrows(ValidationException.class, () -> backend.prepareTransaction(previous, previous));
+        backend.prepareTransaction(previous, previous);
         backend.apply(state(access("alice", "user", Map.of("name", "Renamed repository"), "read")));
         backend.apply(state(access("alice", "user", Map.of("type", "repository", "id", TARGET), "read")));
         assertEquals(List.of(grant), client.getPermissions());
@@ -98,22 +99,70 @@ class ArtifactKeeperNameResolutionTest {
     }
 
     @Test
-    void missingDesiredRepositoryNameOrIdStillPreventsOrphanCleanupAndIdentityWrites() {
+    void missingExplicitRepositoryIdStillPreventsOrphanCleanupAndIdentityWrites() {
         var orphan = new ArtifactKeeperApiPermission("orphan", "user", ALICE.id(), "repository", OTHER, Set.of("read"));
         var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
                 new ArtifactKeeperApiRepository(TARGET, "repo-a")), List.of(orphan));
         var backend = backend(client);
-        for (var target : List.of(Map.of("name", "missing"), Map.of("type", "repository", "id", OTHER))) {
-            var invalid = access("svc-new", "service_account", target, "read");
-            var desired = state(invalid, access("alice", "user", Map.of("name", "repo-a"), "read"));
-            var failure = assertThrows(InvalidAccessException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
-            assertEquals(Set.of(invalid), failure.errors().keySet());
-            assertThrows(ValidationException.class, () -> backend.apply(desired));
-        }
+        var invalid = access("svc-new", "service_account", Map.of("type", "repository", "id", OTHER), "read");
+        var desired = state(invalid, access("alice", "user", Map.of("name", "repo-a"), "read"));
+        var failure = assertThrows(InvalidAccessException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
+        assertEquals(Set.of(invalid), failure.errors().keySet());
+        assertThrows(ValidationException.class, () -> backend.apply(desired));
         assertEquals(List.of(orphan), client.getPermissions());
         assertEquals(0, client.createPermissionCalls());
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createServiceAccountCalls());
+    }
+
+    @Test
+    void repositoryPatternsExpandAndMergeEquivalentTargetsWithoutChangingConditions() throws Exception {
+        var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
+                new ArtifactKeeperApiRepository(TARGET, "release-a", "Release A"),
+                new ArtifactKeeperApiRepository(OTHER, "release-b", "Release B")), List.of());
+        var backend = backend(client);
+        backend.apply(state(access("alice", "user", Map.of("type", "repository", "name", "Release ?"), "read")));
+        assertEquals(Set.of(TARGET, OTHER), client.getPermissions().stream()
+                .map(ArtifactKeeperApiPermission::targetId).collect(java.util.stream.Collectors.toSet()));
+        backend.apply(PactState.empty());
+
+        var desired = state(access("alice", "user", Map.of("name", "release-*"), "read"),
+                access("alice", "user", Map.of("type", "repository", "name", "release-a"), "write"));
+        backend.apply(desired);
+        var grants = client.getPermissions();
+        assertEquals(2, grants.size());
+        var byTarget = grants.stream().collect(java.util.stream.Collectors.toMap(
+                ArtifactKeeperApiPermission::targetId, ArtifactKeeperApiPermission::actions));
+        assertEquals(Set.of("read", "write"), byTarget.get(TARGET));
+        assertEquals(Set.of("read"), byTarget.get(OTHER));
+
+        var conflicting = state(accessWithCidr("alice", Map.of("name", "release-*"), "read", "10.0.0.0/8"),
+                accessWithCidr("alice", Map.of("repository", "release-a"), "write", "192.168.0.0/16"));
+        assertThrows(ValidationException.class, () -> backend.prepareTransaction(desired, conflicting));
+        assertEquals(grants, client.getPermissions(), "conflicting restrictions must not be unioned");
+    }
+
+    @Test
+    void escapedRepositoryWildcardsAreLiteralAndNoMatchIsValid() throws Exception {
+        var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
+                new ArtifactKeeperApiRepository(TARGET, "literal*", "Literal star"),
+                new ArtifactKeeperApiRepository(OTHER, "literalx", "Literal x")), List.of());
+        var backend = backend(client);
+        backend.apply(state(access("alice", "user", Map.of("repository", "literal\\*"), "read")));
+        assertEquals(List.of(TARGET), client.getPermissions().stream()
+                .map(ArtifactKeeperApiPermission::targetId).toList());
+        var exactFuture = state(access("alice", "user", Map.of("name", "future-one"), "read"));
+        backend.apply(exactFuture);
+        assertTrue(client.getPermissions().isEmpty(), "an unmatched exact name is valid for a repository created later");
+        client.repositories(List.of(new ArtifactKeeperApiRepository(TARGET, "future-one", "Future one")));
+        backend.apply(exactFuture);
+        assertEquals(List.of(TARGET), client.getPermissions().stream()
+                .map(ArtifactKeeperApiPermission::targetId).toList());
+        var grant = client.getPermissions().getFirst();
+        backend.apply(state(access("alice", "user", Map.of("type", "repository", "name", "future-*"), "read")));
+        assertEquals(List.of(grant), client.getPermissions(), "exact and pattern selectors resolve to the same target");
+        assertThrows(IllegalArgumentException.class, () -> ArtifactKeeperCompiler.compile(state(
+                access("alice", "user", Map.of("name", "bad\\q"), "read"))));
     }
 
     @Test
@@ -209,23 +258,66 @@ class ArtifactKeeperNameResolutionTest {
     }
 
     @Test
-    void ambiguousAndMissingNamesAndCatalogErrorsNeverDeleteExistingGrants() {
+    void ambiguousProjectNamesAndCatalogErrorsNeverDeleteExistingGrants() {
         var old = new ArtifactKeeperApiPermission("keep", "user", ALICE.id(), "project", TARGET, Set.of("read"));
         var client = client(List.of(old));
-        client.projects(List.of(new ArtifactKeeperApiNamedObject(TARGET, "one", "duplicate"),
+        client.projects(List.of(new ArtifactKeeperApiNamedObject(TARGET, "duplicate", "First project"),
                 new ArtifactKeeperApiNamedObject(OTHER, "two", "duplicate")));
         var backend = backend(client);
         assertThrows(ValidationException.class, () -> backend.apply(state(
                 access("svc-new", "service_account", Map.of("type", "project", "name", "duplicate"), "read"))));
-        assertThrows(ValidationException.class, () -> backend.apply(state(
-                access("alice", "user", Map.of("type", "project", "name", "missing"), "read"))));
         client.failCatalogReads();
-        assertThrows(BackendOperationException.class, () -> backend.apply(state(
-                access("alice", "user", Map.of("type", "project", "name", "one"), "read"))));
+        var desired = state(access("svc-new", "service_account", Map.of("type", "project", "name", "dupl*"), "read"));
+        assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
+        assertThrows(BackendOperationException.class, () -> backend.apply(desired));
         assertEquals(List.of(old), client.getPermissions());
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
         assertEquals(0, client.createServiceAccountCalls());
+    }
+
+    @Test
+    void projectPatternsMatchKeysAndDisplayNamesAndMergeWithIds() throws Exception {
+        var client = client(List.of());
+        client.projects(List.of(new ArtifactKeeperApiNamedObject(TARGET, "Release A", "Release B"),
+                new ArtifactKeeperApiNamedObject(OTHER, "release-b", "Release C"),
+                new ArtifactKeeperApiNamedObject(GROUP, "release-c", "Release CD")));
+        var backend = backend(client);
+        var explicit = access("alice", "user", Map.of("type", "project", "id", TARGET), "write");
+        backend.apply(state(explicit, access("alice", "user", Map.of("type", "project", "name", "Release ?"), "read")));
+        var grants = client.getPermissions();
+        assertEquals(2, grants.size());
+        assertTrue(grants.stream().allMatch(permission -> permission.targetType().equals("project")));
+        var byTarget = grants.stream().collect(java.util.stream.Collectors.toMap(
+                ArtifactKeeperApiPermission::targetId, ArtifactKeeperApiPermission::actions));
+        assertEquals(Map.of(TARGET, Set.of("read", "write"), OTHER, Set.of("read")), byTarget);
+        backend.apply(state(explicit, access("alice", "user", Map.of("type", "project", "id", TARGET), "read"),
+                access("alice", "user", Map.of("type", "project", "id", OTHER), "read")));
+        assertEquals(grants, client.getPermissions());
+    }
+
+    @Test
+    void escapedProjectNamesAndUnmatchedSelectorsRespectAuthoritativeScope() throws Exception {
+        var orphan = new ArtifactKeeperApiPermission("orphan", "user", ALICE.id(), "repository", OTHER, Set.of("read"));
+        var client = client(List.of(orphan));
+        client.projects(List.of(new ArtifactKeeperApiNamedObject(TARGET, "literal*?\\", "Literal"),
+                new ArtifactKeeperApiNamedObject(OTHER, "literalxx\\", "Other")));
+        var backend = backend(client);
+        var missing = state(access("svc-new", "service_account", Map.of("type", "project", "name", "missing"), "read"),
+                access("alice", "user", Map.of("type", "project", "name", "future-*"), "read"));
+        backend.prepareTransaction(PactState.empty(), missing).apply();
+        assertTrue(client.getPermissions().isEmpty());
+        assertEquals(1, client.deletePermissionCalls());
+        assertEquals(0, client.createServiceAccountCalls());
+        backend.apply(state(access("alice", "user", Map.of("type", "project", "name", "literal\\*\\?\\\\"), "read")));
+        assertEquals(List.of(TARGET), client.getPermissions().stream().map(ArtifactKeeperApiPermission::targetId).toList());
+        client.projects(List.of(new ArtifactKeeperApiNamedObject(OTHER, "future-one", "Future project")));
+        backend.apply(missing);
+        assertEquals(List.of(OTHER), client.getPermissions().stream().map(ArtifactKeeperApiPermission::targetId).toList());
+        assertThrows(IllegalArgumentException.class, () -> ArtifactKeeperCompiler.compile(state(
+                access("alice", "user", Map.of("type", "project", "name", "bad\\q"), "read"))));
+        assertThrows(IllegalArgumentException.class, () -> ArtifactKeeperCompiler.compile(state(
+                access("alice", "user", Map.of("type", "project", "id", "*"), "read"))));
     }
 
     @Test
@@ -328,5 +420,11 @@ class ArtifactKeeperNameResolutionTest {
         return new Access(principal, new Resource("company-registry", target), Map.of(
                 "principal-type", Value.string(type), "permissions", Value.set(java.util.Arrays.stream(actions)
                 .map(Value::string).collect(java.util.stream.Collectors.toSet()))));
+    }
+
+    private static Access accessWithCidr(String principal, Map<String, String> target, String action, String cidr) {
+        return new Access(principal, new Resource("company-registry", target), Map.of(
+                "principal-type", Value.string("user"), "permissions", Value.set(Set.of(Value.string(action))),
+                "allowed_cidrs", Value.set(Set.of(Value.string(cidr)))));
     }
 }

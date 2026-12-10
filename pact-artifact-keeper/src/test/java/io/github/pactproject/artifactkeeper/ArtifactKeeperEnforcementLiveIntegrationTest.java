@@ -51,9 +51,8 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
 
             fixture.api("DELETE", "/api/v1/repositories/" + repo, null);
             var afterDeletion = fixture.permissions();
-            assertThrows(io.github.pactproject.api.exception.ValidationException.class,
-                    () -> fixture.backend.prepareTransaction(desired, desired));
-            assertEquals(afterDeletion, fixture.permissions(), "Missing desired names must not trigger cleanup writes");
+            fixture.backend.prepareTransaction(desired, desired);
+            assertEquals(afterDeletion, fixture.permissions(), "Preparation must leave grants untouched");
             String newId = fixture.api("POST", "/api/v1/repositories", Map.of(
                     "key", repo, "name", repo, "format", "generic", "repo_type", "local", "is_public", false))
                     .path("id").asText();
@@ -75,6 +74,48 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
             assertEquals(List.of(current), fixture.permissions(), "Equivalent IDs must preserve the grant");
             restarted.apply(PactState.empty());
             fixture.assertDownload(repo, token, false);
+        }
+    }
+
+    @Test
+    void repositorySelectorsDiscoverNewMatchesOnForcedReconciliationAndRevokeDownloads() throws Exception {
+        try (var fixture = new Fixture()) {
+            String prefix = "pact-it-selector-" + UUID.randomUUID();
+            String outside = fixture.repository(null);
+            String token = fixture.serviceAccountToken();
+            var wildcard = state(fixture.principal, Map.of("name", prefix + "-*"), Set.of("read"), null);
+            var core = new PactCore(List.of(fixture.backend));
+
+            core.apply(wildcard);
+            assertTrue(fixture.permissions().isEmpty());
+            String match = fixture.repository(prefix + "-a", null);
+            var overlapping = state(fixture.principal, Map.of("name", prefix + "-?"), Set.of("write"), null);
+            fixture.assertDownload(match, token, false);
+            core.apply(wildcard);
+            assertTrue(fixture.permissions().isEmpty());
+
+            core.reapply(wildcard);
+            var readGrant = fixture.permissions().getFirst();
+            assertEquals(List.of(readGrant), fixture.permissions());
+            assertEquals(Set.of("read"), readGrant.actions());
+            fixture.assertDownload(match, token, true);
+            fixture.assertDownload(outside, token, false);
+
+            var combined = new java.util.HashSet<>(wildcard.accesses());
+            combined.addAll(overlapping.accesses());
+            core.apply(new PactState(combined));
+            var combinedGrant = fixture.permissions().getFirst();
+            assertEquals(List.of(combinedGrant), fixture.permissions());
+            assertEquals(readGrant.targetId(), combinedGrant.targetId());
+            assertEquals(Set.of("read", "write"), combinedGrant.actions());
+            core.apply(wildcard);
+            assertEquals(Set.of("read"), fixture.permissions().getFirst().actions());
+            fixture.assertDownload(match, token, true);
+
+            core.apply(PactState.empty());
+            assertTrue(fixture.permissions().isEmpty());
+            fixture.assertDownload(match, token, false);
+            fixture.assertDownload(outside, token, false);
         }
     }
 
@@ -284,7 +325,10 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
         }
 
         String repository(String project) throws Exception {
-            String key = "pact-it-boundary-" + UUID.randomUUID();
+            return repository("pact-it-boundary-" + UUID.randomUUID(), project);
+        }
+
+        String repository(String key, String project) throws Exception {
             var body = new java.util.HashMap<String, Object>(Map.of("key", key, "name", key,
                     "format", "generic", "repo_type", "local", "is_public", false));
             if (project != null) body.put("project_id", project);

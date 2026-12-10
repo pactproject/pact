@@ -93,12 +93,19 @@ public final class ArtifactKeeperCompiler {
     private static Target compileTarget(Resource resource) {
         var keys = resource.target().keySet();
         if (keys.equals(Set.of("name")) || keys.equals(Set.of("repository"))) {
-            return new Target("repository", requireTarget(resource, keys.contains("name") ? "name" : "repository"),
+            String selector = requireTarget(resource, keys.contains("name") ? "name" : "repository");
+            NameSelector.parse("repository", selector);
+            return new Target("repository", selector,
                     false, null, null);
         }
         String type = requireTarget(resource, "type");
         if (keys.equals(Set.of("type", "id"))) {
             return new Target(type, uuid(requireTarget(resource, "id")), true, null, null);
+        }
+        if (Set.of("repository", "project").contains(type) && keys.equals(Set.of("type", "name"))) {
+            String selector = requireTarget(resource, "name");
+            NameSelector.parse(type, selector);
+            return new Target(type, selector, false, null, null);
         }
         if (Set.of("system", "global").contains(type)
                 && (keys.equals(Set.of("type")) || keys.equals(Set.of("type", "name")))) {
@@ -122,7 +129,7 @@ public final class ArtifactKeeperCompiler {
             return new Target(type, path, false, requireTarget(resource, "repository"),
                     keys.contains("version") ? requireTarget(resource, "version") : null);
         }
-        if (keys.equals(Set.of("type", "name")) && Set.of("repository", "project", "group").contains(type)) {
+        if (keys.equals(Set.of("type", "name")) && type.equals("group")) {
             return new Target(type, requireTarget(resource, "name"), false, null, null);
         }
         throw new IllegalArgumentException("Artifact Keeper target requires repository/name, type and id, or a supported named target");

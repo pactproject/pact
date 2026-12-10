@@ -56,6 +56,10 @@ public final class ArtifactKeeperState {
         return repositories.containsKey(id);
     }
 
+    public List<ArtifactKeeperApiRepository> repositories() {
+        return List.copyOf(repositories.values());
+    }
+
     public ArtifactKeeperApiRepository repositoryByName(String name) {
         return unique(repositories.values().stream()
                 .filter(repository -> repository.name().equals(name) || repository.displayName().equals(name))

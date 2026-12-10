@@ -83,9 +83,10 @@ resources:
 
 ### Names and explicit IDs
 
-Names are exact, case-sensitive references. PACT resolves every desired reference
-before changing permissions and rejects missing or ambiguous matches. A name
-and an ID resolving to the same object produce the same grant; switching forms
+Name matching is case-sensitive. PACT resolves every desired reference before
+changing permissions and rejects missing required references and ambiguous exact
+matches. Repository and project selectors can match zero or more targets, as described
+below. A name and an ID resolving to the same object produce the same grant; switching forms
 does not recreate it. Catalogs are loaded only when needed and only cached within
 one reconciliation, so renames and new objects are visible on the next apply.
 
@@ -132,6 +133,32 @@ Names are configuration references, not durable snapshots of an object ID.
 Reusing a name for another object changes what the next reconciliation targets;
 use an explicit ID when the declaration must remain bound to one object.
 
+Repository and project names accept full-string selectors: `*` matches zero or more
+characters, `?` matches one character, and `\*`, `\?`, and `\\` escape
+those characters. Matching is case-sensitive and applies to keys and display
+names. The legacy repository target forms and the generic
+`{type: repository, name: value}` and `{type: project, name: value}` forms share
+this syntax. An exact selector matching multiple objects fails. Wildcard
+selectors select every matching object. No match is valid and produces no grant
+for that selector, so an object created later can match during a subsequent
+forced reconciliation. Explicit IDs remain exact UUIDs. An explicit project ID
+continues to bypass the optional project catalog. Group names and artifact
+repository references retain exact matching.
+
+Every reconciliation reads the complete catalog for the selected target type
+before resolving a selector. An incomplete or failed catalog read blocks all permission writes and
+cleanup. Overlapping selectors and name/ID-equivalent declarations resolve to
+the same native target IDs and merge actions only when their restrictions are
+identical; conflicting `allowed_cidrs` values fail before writes. The existing
+authoritative scope remains the entire configured Artifact Keeper permission
+collection, so an unmatched desired selector does not narrow cleanup scope.
+
+Artifact Keeper deny rules
+and conditional policy expressions are not currently represented: PACT supports
+allow actions with optional `allowed_cidrs` only. Supporting deny conditions
+requires a separate declaration model and server enforcement tests; it must not
+be inferred from or merged into CIDR restrictions.
+
 ### Repository deletion and recreation
 
 Permissions are compared using the native target type and ID. A stored
@@ -144,9 +171,10 @@ permission IDs participate in cleanup, including duplicate grants.
 
 On the next apply, a named declaration resolves to the recreated repository's
 new ID and creates the requested grants there. A grant already matching that
-new ID is retained. An explicit old repository ID, or a desired name still
-missing or ambiguous in the catalog, fails validation before any permission or
-account writes, including orphan deletion. Failed or incomplete catalog reads
+new ID is retained. An explicit old repository ID or an ambiguous exact
+repository name fails validation before any permission or account writes,
+including orphan deletion. An unmatched repository name contributes no desired
+grants. Failed or incomplete catalog reads
 also stop reconciliation; they are never interpreted as an empty catalog.
 This fixes the earlier behavior where one orphan repository grant stopped
 preparation of the entire Artifact Keeper backend, including unrelated cleanup.
@@ -156,26 +184,24 @@ not recreate the deleted repository or restore its orphan permissions.
 External recreation alone does not trigger reconciliation. After successful
 startup, ordinary core calls skip equal declarations, and Kubernetes informer resync does not
 periodically re-resolve repository names or retry these reference failures.
-Correct missing desired references first, then change the declaration to the
-current name/ID or restart PACT to force startup reconciliation. Restart can
-fail while a current desired reference is missing. Disabling Kubernetes
-finalizers only unblocks resource deletion; it does not repair Artifact Keeper
-permissions or change this validation behavior.
+Correct missing required references before forcing reconciliation. Once the
+repository exists, changing the declaration or restarting PACT can trigger a
+fresh match. Restart can fail while a required reference is missing. Kubernetes
+can complete DataAccess deletion while Artifact Keeper cleanup is still pending.
 
 Kubernetes can enable `reconciliation-interval-millis` (default `0`, disabled).
 Each periodic pass reads current source and Secrets and re-resolves names through
 the normal backend transaction path. A same-key replacement is then repaired
 without a spec change or restart, including overlapping DataAccess declarations.
-Missing/ambiguous desired references and incomplete catalogs still prevent writes;
+Missing required references, ambiguous exact matches and incomplete catalogs prevent writes;
 the next interval retries. An explicit old UUID never follows the replacement.
 
 For a repository selected by a still-valid name/key, deleting its only
 DataAccess and then creating it again is a supported repair path: deletion
 reconciles the aggregate without those grants, and creation resolves the new
 repository ID. Wait for the old DataAccess to disappear before recreating the
-same Kubernetes name. With finalizers enabled, disappearance follows successful
-cleanup; with opt-out it does not prove revocation. A declaration pinned to the
-old repository ID must be updated to the new ID.
+same Kubernetes name. Backend cleanup runs asynchronously after deletion.
+A declaration pinned to the old repository ID must be updated to the new ID.
 
 If another DataAccess still requests exactly the same accesses, deleting and
 recreating just one leaves the aggregate unchanged. Core skips that equal state,
@@ -188,8 +214,8 @@ enforcement scenario deletes/recreates a private repository under the same key,
 verifies a new ID and denied downloads before repair, then checks startup repair,
 name/ID equivalence and revocation. Fake tests force orphan rows independently of
 the server's cascade behavior.
-Real Kubernetes/AK tests also cover delete/recreate with finalizers enabled and
-disabled, startup with a deleting resource, and the unchanged overlapping-state
+Real Kubernetes/AK tests also cover delete/recreate, startup with a deleting
+resource held by a legacy PACT finalizer, and the unchanged overlapping-state
 case followed by startup repair. With periodic reconciliation enabled, live tests
 verify replacement-ID repair in the same process with unchanged overlapping specs.
 
