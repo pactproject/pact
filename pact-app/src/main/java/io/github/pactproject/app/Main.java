@@ -1,6 +1,7 @@
 package io.github.pactproject.app;
 
 import java.nio.file.Path;
+import java.util.Arrays;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -14,9 +15,25 @@ public final class Main
 
     public static void main(String[] args)
     {
+        if (args.length > 0 && args[0].equals("pact-preview")) {
+            int status = PreviewCommand.run(Arrays.copyOfRange(args, 1, args.length), System.out, System.err);
+            if (status != 0) {
+                System.exit(status);
+            }
+            return;
+        }
+        if (args.length > 0 && args[0].equals("pact-preview-serve")) {
+            int status = PreviewHttpServer.run(Arrays.copyOfRange(args, 1, args.length), System.err);
+            if (status != 0) {
+                System.exit(status);
+            }
+            return;
+        }
+
         if (args.length != 2) {
             System.err.println(
-                    "Usage: pact-app <config> <plugins-directory>"
+                    "Usage: pact-app <config> <plugins-directory>\n" + PreviewCommand.USAGE
+                            + "\n" + PreviewHttpServer.USAGE
             );
             System.exit(2);
         }

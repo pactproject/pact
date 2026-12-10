@@ -159,21 +159,52 @@ Run the application with the config path and plugins directory:
 pact-app <config> <plugins-directory>
 ```
 
-## Configuration migration
+### Preview PostgreSQL policy
 
-PostgreSQL and Elasticsearch now default to `reconciliation-mode: authoritative`.
-Before upgrading, declare all grants/assignments required within their documented
-scope, or explicitly set PostgreSQL `grantor` / Elasticsearch `managed` to retain
-the previous ownership boundary. PostgreSQL authoritative mode requires
-superuser authority. Its removed `preserve-default-public-privileges` key is
-rejected; PUBLIC grants are ordinary ACLs and must be declared to retain them.
+Use the `pact-preview` subcommand with the same configuration, plugin directory
+and Kubernetes credentials as the controller. Select one PostgreSQL backend
+by its configured ID. Repeat `--upsert` to add or replace DataAccess manifests
+by namespace and name, or `--delete` to remove resources from the proposed
+aggregate. With no edits, the preview compares the live catalog against the
+current declarations.
+
+```sh
+java --enable-preview -cp '/opt/pact/lib/*' io.github.pactproject.app.Main \
+  pact-preview /etc/pact/config.yaml /opt/pact/plugins analytics \
+  --upsert proposed.yaml --delete team-a/old-policy
+```
+
+In the PACT container, pass arguments starting with `pact-preview` to the
+existing entrypoint. The command reads Kubernetes source and PostgreSQL
+catalogs without starting the controller, changing DataAccess resources or
+status, or applying policy. Filesystem configurations and backends without
+preview support are rejected. The JSON report covers the selected backend and
+includes the observation window, source resource versions, current and proposed
+database scope, grant and ownership snapshots, and ordered SQL where the plan is
+complete. An incomplete report omits SQL and exits with status 1. See the
+PostgreSQL preview limitations before interpreting the report.
+[PostgreSQL plugin](pact-postgresql/README.md#testing).
+
+Agents can submit inline DataAccess edits to a loopback HTTP service that uses
+the same planner. [Preview HTTP API](docs/pact-preview-api.md)
+
+## Configuration and reconciliation scope
+
+The PostgreSQL plugin in this tree reconciles direct ACLs across grantors
+in databases referenced by current declarations. It requires a superuser
+connection. Declare every required managed direct grant, including `PUBLIC`
+grants, before enabling reconciliation. Removing the last current reference
+releases the database with its existing ACLs and owners.
+[PostgreSQL backend](pact-postgresql/README.md)
+
+Elasticsearch defaults to `reconciliation-mode: authoritative`. Use the
+explicit `managed` mode to preserve foreign role assignments.
+[Elasticsearch backend](pact-elasticsearch/README.md)
 
 Explicit Kubernetes identities default to `ensure: true`; set `false` to require
 an existing account. Use either `backend: id` or `backends: [id1, id2]`.
 Unsupported explicit identities fail validation instead of being ignored.
-See the module READMEs for scope, credentials and migration details. The plugin
-API method is now `prepareTransaction`; rebuild plugins overriding the old
-`prepare` method against this API.
+See the module READMEs for scope and credentials.
 
 ## Docker image
 

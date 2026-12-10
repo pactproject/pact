@@ -5,6 +5,7 @@ import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.StateProvider;
 import io.github.pactproject.api.StateReconciler;
 import io.github.pactproject.api.exception.StateReconciliationException;
+import io.github.pactproject.api.WriteScopeVerifier;
 import io.github.pactproject.app.config.PactConfig;
 import io.github.pactproject.app.config.PactConfigException;
 import io.github.pactproject.app.config.PactConfigLoader;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CountDownLatch;
@@ -184,14 +186,64 @@ public final class PactApplication
             managedStateProvider.start(
                     new StateReconciler() {
                         @Override
-                        public void reconcile(PactState state, Set<String> deferredBackends, boolean force)
+                        public Set<String> configuredBackendIds()
+                        {
+                            return core.configuredBackendIds();
+                        }
+
+                        @Override
+                        public Set<String> currentSourceBackends()
+                        {
+                            return core.currentSourceBackends();
+                        }
+
+                        @Override
+                        public Map<String, String> appliedStateFormats()
+                        {
+                            return core.appliedStateFormats();
+                        }
+
+                        @Override
+                        public PactState restoreAppliedSnapshot(String backendId, PactState snapshot, String format)
                                 throws StateReconciliationException
                         {
                             try {
-                                core.reconcile(state, deferredBackends, force);
+                                return core.restoreAppliedSnapshot(backendId, snapshot, format);
+                            } catch (CoreException failure) {
+                                throw new StateReconciliationException("Could not restore the applied snapshot",
+                                        failure, backendId);
+                            }
+                        }
+
+                        @Override
+                        public void reconcile(PactState state, Set<String> deferredBackends, boolean force)
+                                throws StateReconciliationException
+                        {
+                            reconcile(state, deferredBackends, force, () -> {});
+                        }
+
+                        @Override
+                        public void reconcile(PactState state, Set<String> deferredBackends, boolean force,
+                                WriteScopeVerifier verifier)
+                                throws StateReconciliationException
+                        {
+                            try {
+                                core.reconcile(state, deferredBackends, force, verifier);
                             }
                             catch (CoreException e) {
-                                throw new StateReconciliationException("Failed to reconcile desired state", e);
+                                throw new StateReconciliationException("Failed to reconcile desired state", e, e.backendId());
+                            }
+                        }
+
+                        @Override
+                        public void reconcile(PactState state, Set<String> deferredBackends, Set<String> forcedBackends,
+                                WriteScopeVerifier verifier) throws StateReconciliationException
+                        {
+                            try {
+                                core.reconcile(state, deferredBackends, forcedBackends, verifier);
+                            }
+                            catch (CoreException e) {
+                                throw new StateReconciliationException("Failed to reconcile desired state", e, e.backendId());
                             }
                         }
 
