@@ -13,6 +13,7 @@ import io.github.pactproject.artifactkeeper.ArtifactKeeperApiProfile;
 import io.github.pactproject.artifactkeeper.ArtifactKeeperConfig;
 import io.github.pactproject.artifactkeeper.ArtifactKeeperUnits;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiPermission;
+import io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException;
 import io.github.pactproject.artifactkeeper.client.ArtifactKeeperHttpClient;
 import io.github.pactproject.core.InMemoryUnitStore;
 import io.github.pactproject.core.UnitEngine;
@@ -34,7 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
+import java.util.concurrent.Callable;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -67,16 +68,10 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                 fixture.recreateRepository();
                 assertNotEquals(oldRepositoryId, fixture.repositoryId);
                 await(() -> {
-                    try {
-                        var grants = fixture.ak.getPermissions();
-                        return grants.size() == 5
-                                && grants.stream().anyMatch(p -> p.targetId().equals(fixture.repositoryId))
-                                && grants.stream().noneMatch(p -> p.targetId().equals(oldRepositoryId));
-                    } catch (io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException failure) {
-                        if (failure.getMessage() != null && failure.getMessage().startsWith(
-                                "Artifact Keeper catalog is incomplete or inconsistent: /api/v1/permissions")) return false;
-                        throw new AssertionError("Cannot inspect periodic repair", failure);
-                    }
+                    var grants = fixture.permissions();
+                    return grants.size() == 5
+                            && grants.stream().anyMatch(p -> p.targetId().equals(fixture.repositoryId))
+                            && grants.stream().noneMatch(p -> p.targetId().equals(oldRepositoryId));
                 }, "periodic repair without a source change or process restart");
                 fixture.awaitReady();
                 fixture.assertGrants();
@@ -104,12 +99,10 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                 provider.startUnits(core);
                 fixture.createDataAccess(fixture.repository);
                 fixture.awaitReady();
-                fixture.assertGrants();
+                var original = fixture.assertGrants();
                 var first = fixture.resources().withName(fixture.name).get();
                 String oldUid = first.getMetadata().getUid();
                 String oldRepositoryId = fixture.repositoryId, oldArtifactId = fixture.artifactId;
-                var oldPermissionIds = fixture.permissions().stream().map(ArtifactKeeperApiPermission::id)
-                        .collect(Collectors.toSet());
                 assertFalse(first.getMetadata().getFinalizers() != null
                         && first.getMetadata().getFinalizers().contains(base.group() + "/data-access"));
                 fixture.recreateRepository();
@@ -123,11 +116,15 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                 var replacement = fixture.resources().withName(fixture.name).get();
                 assertNotEquals(oldUid, replacement.getMetadata().getUid());
                 assertEquals(1L, replacement.getMetadata().getGeneration().longValue());
-                fixture.assertGrants();
-                assertFalse(fixture.permissions().stream().anyMatch(permission ->
-                        permission.targetId().equals(oldRepositoryId)
-                                || (!oldArtifactId.equals(fixture.artifactId) && permission.targetId().equals(oldArtifactId))));
-                assertTrue(fixture.permissions().stream().noneMatch(permission -> oldPermissionIds.contains(permission.id())));
+                var current = fixture.assertGrants();
+                // DELETE and ADD may coalesce. Unchanged project/group permissions can retain their IDs.
+                var revoked = original.stream()
+                        .filter(p -> p.targetType().equals("repository")
+                                || (p.targetType().equals("artifact") && !oldArtifactId.equals(fixture.artifactId)))
+                        .map(ArtifactKeeperApiPermission::id).collect(Collectors.toSet());
+                assertEquals(oldArtifactId.equals(fixture.artifactId) ? 2 : 3, revoked.size());
+                assertTrue(current.stream().noneMatch(p -> revoked.contains(p.id())),
+                        "A permission on a replaced target survived reconciliation");
                 fixture.deleteAndAwait();
             }
         }
@@ -153,27 +150,15 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
 
                 String firstId = fixture.createProject(prefix + "-a");
                 String secondId = fixture.createProject(prefix + "-long");
-                String unrelatedId = fixture.createProject("pact-it-unrelated-" + UUID.randomUUID());
-                await(() -> fixture.permissions().size() == 2, "periodic discovery of newly created projects");
-                assertEquals(Set.of(firstId, secondId), fixture.permissions().stream()
-                        .map(ArtifactKeeperApiPermission::targetId).collect(Collectors.toSet()));
-                assertTrue(fixture.permissions().stream().allMatch(p -> p.targetType().equals("project")
-                        && p.actions().equals(Set.of("read"))));
+                fixture.createProject("pact-it-unrelated-" + UUID.randomUUID());
+                fixture.awaitProjectGrants(Map.of(firstId, Set.of("read"), secondId, Set.of("read")));
 
                 fixture.createProjectSelectorDataAccess(narrow, narrowSelector, "write");
-                await(() -> fixture.permissions().size() == 2 && fixture.permissions().stream()
-                        .filter(p -> p.targetId().equals(firstId)).findFirst()
-                        .map(p -> p.actions().equals(Set.of("read", "write"))).orElse(false), "overlapping project selector aggregation");
-                assertEquals(Set.of("read"), fixture.permissions().stream().filter(p -> p.targetId().equals(secondId))
-                        .findFirst().orElseThrow().actions());
-                assertFalse(fixture.permissions().stream().anyMatch(p -> p.targetId().equals(unrelatedId)));
+                fixture.awaitProjectGrants(Map.of(firstId, Set.of("read", "write"), secondId, Set.of("read")));
 
                 fixture.resources().withName(broad).delete();
                 await(() -> fixture.resources().withName(broad).get() == null, "remove the broad project declaration");
-                await(() -> fixture.permissions().size() == 1, "precise revoke for the project selected only by the removed declaration");
-                var retained = fixture.permissions().getFirst();
-                assertEquals(firstId, retained.targetId());
-                assertEquals(Set.of("write"), retained.actions());
+                fixture.awaitProjectGrants(Map.of(firstId, Set.of("write")));
                 fixture.deleteAndAwait(narrow);
             }
         }
@@ -254,13 +239,28 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
         }
     }
 
-    private static void await(BooleanSupplier condition, String description) throws Exception {
+    private static final Set<String> CHANGING_PERMISSION_CATALOG = Set.of(
+            "Artifact Keeper catalog pagination changed during read: /api/v1/permissions",
+            "Artifact Keeper catalog is incomplete or inconsistent: /api/v1/permissions",
+            "Artifact Keeper catalog total does not match loaded items: /api/v1/permissions");
+
+    private static void await(Callable<Boolean> condition, String description) throws Exception {
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
+        ArtifactKeeperClientException lastFailure = null;
         while (System.nanoTime() < deadline) {
-            if (condition.getAsBoolean()) return;
+            try {
+                if (condition.call()) return;
+                lastFailure = null;
+            } catch (ArtifactKeeperClientException failure) {
+                // A concurrent write can change pagination totals. Only a complete read can satisfy the condition.
+                if (failure.getMessage() == null || !CHANGING_PERMISSION_CATALOG.contains(failure.getMessage())) {
+                    throw failure;
+                }
+                lastFailure = failure;
+            }
             Thread.sleep(100);
         }
-        fail("Timed out waiting for " + description);
+        fail("Timed out waiting for " + description, lastFailure);
     }
 
     private static String required(String name) {
@@ -440,6 +440,16 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             resources().resource(Serialization.unmarshal(yaml, GenericKubernetesResource.class)).create();
         }
 
+        void awaitProjectGrants(Map<String, Set<String>> expected) throws Exception {
+            // Replacing a grant can pass through the expected count before the final create.
+            await(() -> {
+                var grants = permissions();
+                return grants.size() == expected.size() && expected.entrySet().stream().allMatch(entry ->
+                        grants.stream().anyMatch(p -> p.targetType().equals("project")
+                                && p.targetId().equals(entry.getKey()) && p.actions().equals(entry.getValue())));
+            }, "exact project grants " + expected);
+        }
+
         void awaitReady() throws Exception {
             awaitReady(name);
         }
@@ -457,23 +467,25 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
             }, "permissions for " + resourceName);
         }
 
-        List<ArtifactKeeperApiPermission> permissions() {
-            try { return ak.getPermissions(); }
-            catch (io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException e) { throw new AssertionError("Cannot inspect live grants", e); }
+        List<ArtifactKeeperApiPermission> permissions() throws ArtifactKeeperClientException {
+            return ak.getPermissions();
         }
 
-        void assertGrants() throws Exception {
+        List<ArtifactKeeperApiPermission> assertGrants() throws Exception {
             var grants = permissions();
             assertEquals(5, grants.size());
             List<io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiUser> users;
             try { users = ak.getUsers(); }
-            catch (io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException e) {
+            catch (ArtifactKeeperClientException e) {
                 throw new AssertionError("Cannot inspect live users", e);
             }
             String humanId = users.stream().filter(u -> u.username().equals(user)).findFirst().orElseThrow().id();
             String serviceId = users.stream().filter(u -> u.username().equals(serviceAccount)).findFirst().orElseThrow().id();
             assertEquals(Set.of("repository:" + repositoryId, "artifact:" + artifactId, "project:" + projectId, "group:" + groupId),
                     grants.stream().map(p -> p.targetType() + ":" + p.targetId()).collect(Collectors.toSet()));
+            assertEquals(Set.of(humanId, serviceId), grants.stream()
+                    .filter(grant -> grant.targetType().equals("repository"))
+                    .map(ArtifactKeeperApiPermission::principalId).collect(Collectors.toSet()));
             for (var grant : grants) {
                 assertEquals(Set.of("read"), grant.actions());
                 switch (grant.targetType()) {
@@ -488,6 +500,7 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
                     default -> fail("Unexpected target type");
                 }
             }
+            return grants;
         }
 
         void deleteAndAwait() throws Exception {
@@ -497,29 +510,7 @@ class KubernetesArtifactKeeperLiveIntegrationTest {
         void deleteAndAwait(String resourceName) throws Exception {
             resources().withName(resourceName).delete();
             await(() -> resources().withName(resourceName).get() == null, "DataAccess API deletion");
-            var inconsistent = new java.util.concurrent.atomic.AtomicReference<Exception>();
-            try {
-                await(() -> {
-                    try {
-                        boolean empty = ak.getPermissions().isEmpty();
-                        inconsistent.set(null);
-                        return empty;
-                    } catch (io.github.pactproject.artifactkeeper.client.ArtifactKeeperClientException failure) {
-                        // An observer can race asynchronous opt-out cleanup.
-                        // Keep waiting for a successful complete read; an
-                        // inconsistent catalog is never evidence of emptiness.
-                        if (failure.getMessage() == null || !failure.getMessage().startsWith(
-                                "Artifact Keeper catalog is incomplete or inconsistent: /api/v1/permissions")) {
-                            throw new AssertionError("Cannot inspect live grants", failure);
-                        }
-                        inconsistent.set(failure);
-                        return false;
-                    }
-                }, "removal of actual Artifact Keeper permissions");
-            } catch (AssertionError timeout) {
-                if (inconsistent.get() != null) timeout.addSuppressed(inconsistent.get());
-                throw timeout;
-            }
+            await(() -> permissions().isEmpty(), "removal of actual Artifact Keeper permissions");
         }
 
         JsonNode api(String method, String path, Object body) throws Exception {
