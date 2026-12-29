@@ -62,7 +62,7 @@ reconciliation=<id> backend=search phase=reconcile result=failed duration_ms=55
   catalog object. Routine no-op/idempotent behavior should remain distinguishable
   from a failed operation or lost response.
 
-See [TESTING.md](TESTING.md) for concrete tests and the backend test contract.
+See [test inventory](testing.md) for concrete tests and the backend test contract.
 
 ## Blocked Kubernetes snapshot
 

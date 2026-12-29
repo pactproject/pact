@@ -1,15 +1,18 @@
 # Working on PACT
 
+For infrastructure changes, start with the [access review guide](docs/operations/access-review.md)
+and the [backend index](docs/README.md#find-a-service). A review is read-only.
+
 PACT is a Java 21 / Maven plugin project for declarative access reconciliation.
 These instructions cover both new backends and changes to existing plugins.
 
 ## Before making changes
 
-- Read `README.md`, `BACKEND_DEVELOPMENT.md`, the affected backend README,
+- Read `README.md`, `docs/development/backend-development.md`, the affected backend README,
   its factory/config, compiler/resolver, synchronizer, client, and tests.
-  Read `TESTING.md` for the shared test contract and current coverage map.
-  Read `INTEGRATION_TESTS.md` before running live tests. For Elasticsearch,
-  also consult `pact-elasticsearch/OPERATOR_GUIDE.ru.md`.
+  Read `docs/development/testing.md` for the shared test contract and current coverage map.
+  Read `docs/development/integration-tests.md` before running live tests. For Elasticsearch,
+  also consult `pact-elasticsearch/docs/recipes.md`.
 - Inspect `git status` and existing diffs first. Work may already be in progress,
   including in this file; preserve unrelated staged and unstaged changes.
 - Trace the public declaration through its state provider, `pact-api`, core,
@@ -43,8 +46,7 @@ These instructions cover both new backends and changes to existing plugins.
   them. Preserve target type and scope when converting names to IDs.
 - Desired state is authoritative within the documented backend scope. Do not
   silently introduce preserve-unmanaged behavior or broaden that scope.
-  The required default for all backends is `authoritative`; see the current
-  backend scope and explicit compatibility modes below. Changes to defaults
+  The required default for all backends is `authoritative`; read the module README for the exact boundary. Changes to defaults
   require documented migration, not an incidental documentation/refactor fix.
 - Registration and preview are read-only. Validate before mutating each unit.
   A failed unit can leave other units applied. Recover from the latest source
@@ -102,68 +104,32 @@ These instructions cover both new backends and changes to existing plugins.
   aggregate. Return secret-free display text with known changes and warnings.
   Keep SQL formatting inside PostgreSQL. Never execute preview text.
 
-## Designing and implementing a backend
+## Implement a backend
 
-Before coding, record the following contract in the module README and tests:
+Read [the design and review checklist](docs/development/backend-development.md).
+Document scope, selector semantics, destructive effects, membership and password
+behavior, required privileges, supported server versions and failure recovery
+in the module README and tests before implementation.
 
-1. Configured scope, ownership/collision rules, authoritative default, optional
-   preservation mode, and effects of empty state or the final declaration's
-   removal. State how previous state keeps removed targets in cleanup scope.
-2. Supported target hierarchy, exact names versus IDs, privilege catalog,
-   inheritance, wildcards, deny rules and aggregation. Distinguish explicit
-   grants from effective authorization through groups, ownership or defaults.
-3. Principal existence requirements, identity-only behavior, ensure/create,
-   credential generation/rotation and irreversible effects. Never turn account
-   removal into an implicit consequence of removing access.
-4. Supported server/API versions, required service-account privileges,
-   pagination, timeouts, retry semantics, concurrency/consistency limits and
-   whether a single writer is required. Do not assume writes are safe to retry
-   after a lost response or that an incomplete catalog means an empty scope.
-5. Validation and write ordering, failure reporting and recovery. Describe
-   the stable key, checkpoint format, cleanup authority, irreversible effects
-   and verification after interrupted application.
-
-Implementation rules:
-
-- Use a pure deterministic compiler, immutable domain model, read-only
-  reference resolver, diff/synchronizer, narrow `api` client, and `client`
-  protocol adapter where needed. Keep configuration in a validating config
-  type and backend orchestration small. Do not add empty layers or broadly
-  reorganize an existing backend merely to match directory names.
-- Validate target shape, backend ID, supported attributes/config keys,
-  privilege combinations and references for the complete desired state before
-  mutations, including identity writes. Check externally supplied privilege
-  catalogs read-only; do not hard-code an obsolete privilege list.
-- Resolve exact references to canonical typed IDs within the correct parent
-  scope. Load all catalog pages. Reject missing required or ambiguous matches
-  and malformed responses. Name/ID-equivalent declarations should produce no rewrite.
-  Define cache lifetime so renames and newly created objects become visible.
-- Normalize actual/desired objects before diffing. Aggregate overlapping
-  declarations deterministically; make create/update/delete/no-op and duplicate
-  handling explicit. Verify scope and ownership before destructive operations.
-- Expect external rename/move/deletion/recreation of targets and principals.
-  Define name-following versus native-ID selectors; reused names and ID-looking
-  names must not adopt old grants. Missing required references fail before writes.
-  Permit precise in-scope cleanup of orphan actual grants and missing previous
-  targets where supported, retaining all physical permission IDs without a
-  deleted display-name lookup. Catalog failures or incomplete reads are not
-  deletion. Document safe failure if ownership/type/scope is unknown, reference
-  changes across preview, apply and retry, and actual repair triggers. Cover B12
-  in TESTING.md; external recreation alone does not imply periodic drift repair.
-- Keep external SDK types and transport/SQL construction in adapters; expose
-  domain values to compilers and synchronizers. Quote SQL identifiers, bind
-  values where supported, and encode URL components safely. Never use fuzzy
-  lookup, schema-fallback writes or swallowed read errors as recovery.
-- Surface operational failures as `spi.BackendException` with an operator-safe
-  message. Only attach origins to diagnostics safe for those sources.
-- Release persistent resources through `Backend.close()`; close must not revoke
-  grants or delete identities. The application closes backends before unloading
-  plugins and cleans up already-created clients on later initialization failure.
-  A factory must release resources it allocates if its own construction fails.
+- Validate all inputs for a unit before mutations, including identity changes.
+  Reject unsupported keys and ambiguous references. Load every page and
+  verify completeness. Never turn read failure into absence.
+- Resolve names to typed IDs in the correct parent. Guard against external
+  rename, deletion, recreation, stale names, duplicate grants and collisions.
+  Verify ownership before removing anything. Preserve unrelated scopes.
+- Keep service-specific code in the plugin. Separate deterministic policy
+  decisions from network and database calls. Use immutable values and
+  narrow clients. Avoid unused layers, global caches and shared credentials.
+- Bind SQL values, quote identifiers and encode URL components safely.
+  Expose checked, sanitized failures and map attributable diagnostics to
+  opaque origins. Close clients on factory failure and shutdown. Closing a
+  plugin must never revoke grants or remove users.
+- Never delete accounts on grant removal. Preserve existing defaults, aliases,
+  generated names and persisted formats unless migration is explicitly in scope.
 
 ## Unit execution and recovery
 
-- Read `pact-core/README.md`, `pact-store/README.md` and `docs/run-14.ru.md`.
+- Read `pact-core/README.md`, `pact-store/README.md` and `docs/operations/installation.md`.
   Use one writer per physical scope. Check backend type, physical binding and
   format before interpreting a checkpoint. Do not silently adopt replacements.
 - Register every previous unit key exactly once, including cleanup. Only
@@ -183,22 +149,11 @@ Implementation rules:
 
 ## Adding a plugin to the distribution
 
-1. Add `pact-<name>` to the root Maven modules. Follow existing group/package
-   conventions and depend on `pact-api` at `${pact.api.version}`. Root app/API
-   and individual plugins have separate versions; do not mechanically bump all.
-2. Implement `BackendFactory.type()` and `create(id, Map<String, String>)`;
-   validate config/defaults during creation without mutating the service.
-   Register the fully qualified factory name in
-   `src/main/resources/META-INF/services/io.github.pactproject.api.BackendFactory`.
-   Plugin types must be unique; instance IDs must remain arbitrary.
-3. Add the module to Dockerfile dependency collection and plugin-JAR copying.
-   Plugins are ordinary JARs; runtime dependencies must also be available.
-   The loader scans top-level JARs in the plugins directory using a shared,
-   parented classloader; do not assume per-plugin dependency isolation. Check
-   dependency conflicts and packaged ServiceLoader discovery.
-4. Update module configuration/access examples for filesystem and Kubernetes,
-   root component docs, and integration runner/Compose/CI fixtures as applicable.
-   A module passing Maven tests is not proof it is included in the image.
+Follow the [distribution checklist](docs/development/backend-development.md#include-a-backend-in-the-pact-distribution).
+Use `${pact.api.version}` for the API dependency. Keep module versions
+independent. Verify both Dockerfile lists, shared classloader compatibility
+and packaged ServiceLoader discovery. Update provider examples, the service
+index and applicable Compose, runner and CI fixtures.
 
 ## Updating an existing backend
 
@@ -214,175 +169,60 @@ Implementation rules:
 - Keep module docs, provider examples, fixtures and version references aligned.
   Test final-declaration removal and restart recovery from accepted checkpoints.
 
-## Compatibility and configuration
+## Service contracts
 
-### Ranger
+The module README owns the service contract. Read its linked details before
+changing implementation or examples. Check these boundaries in particular.
 
-- Load the configured service's type and ServiceDef; derive resource hierarchy,
-  recursive support, privilege names, masks and row filters from that definition.
-  Backend ID need not equal ServiceDef type. Do not add service-name allow-lists.
-- Ranger v14 reconciles all policies in the configured service. Reject the
-  removed label-only option. Labels never restrict updates or cleanup.
-  Missing policy users are ensured with
-  random passwords that are neither retained nor logged; users survive cleanup.
-- Preserve allow/deny, `dataMask`, `rowFilter`, recursive target flags,
-  conditions, validity schedules and override semantics. See its compiler tests
-  before changing policy identity or aggregation. Live Ranger API tests do not
-  establish enforcement by HDFS/Ozone/Trino/Kafka applications.
-
-### PostgreSQL
-
-- Read `pact-postgresql/SPEC.ru.md` for the PostgreSQL policy contract.
-- Require a superuser and verify physical cluster and database identities.
-  Exact database references participate even with no matches or grants.
-  Removing the last reference reconciles a tracked database to empty,
-  including manual and PUBLIC direct non-owner ACLs and tracked schema
-  defaults. Keep roles, owners, memberships and untracked defaults. A missing
-  or replaced database blocks release. Verify commit before forgetting scope.
-- Support database/schema/table/column, sequence and routine siblings, and
-  foreign-data wrappers and servers. Parse `*`, `?`, and escapes for object
-  names. Database, principal, and `owner` values remain exact. Exact routines
-  need argument signatures including `()`; name patterns select overloads.
-  An unmatched exact or pattern selector contributes no grants. Unknown
-  required roles and incomplete catalogs block writes. Ancestor grants
-  derived from a rule apply only along fully matched paths.
-- Include direct ACLs across grantors and PUBLIC. Schema `defaultPrivileges`
-  manage native defaults and direct grants for the creator's matching objects.
-  Infer the projected schema owner unless creator is explicit. Exact grants
-  replace derived rights per path and grantee. Wildcards add rights.
-  Confirm OIDs before clearing old categories in the same transaction.
-  Follow `pact-postgresql/README.md` for unsupported fields and dblink setup.
-- Object ownership is opt-in through `access.ownership: [schema, table, ...]`
-  (filesystem: `attributes.ownership`). The principal is the requested owner.
-  Resolve canonical objects, role references, conflicts and owned-sequence
-  dependencies before identity writes. Owner-filtered restrictions must
-  remain stable against projected ownership. Apply owners before reconciling
-  ACLs against the resulting owners. Removing ownership leaves the owner in
-  place. Preserve native dependent sequences and avoid recursive adoption.
-- Identities can ensure roles independently of grants and rotate Secret-backed
-  passwords. Existing role attributes stay unchanged; accounts are not dropped.
-  Identity changes precede grants and can survive database failures.
-  JDBC reconciliation is atomic per database, not across databases. Check actual
-  ACL results: successful SQL execution alone does not prove a grant took effect.
-- Explicit Kubernetes `spec.identities[].roleMemberships` manages direct role
-  membership cluster-wide on PostgreSQL 16 or later.
-  Omitted fields or identities leave membership alone. `[]` clears direct
-  memberships within scope. The optional `role-membership-allowlist` limits both
-  grants and revokes; with the key omitted, all direct memberships of an opted-in
-  identity participate across grantors. Preserve alternate inheritance paths and
-  protect dependent grants outside the transition. Omitting a previously
-  managed identity leaves its memberships in place.
-
-### Artifact Keeper
-
-- Preserve the original Artifact Keeper declaration format: arbitrary
-  `<backend_id>.name` identifies a repository, `access.users` may mix human
-  usernames and `svc-*` service-account names, and missing `svc-*` accounts are
-  ensured. Existing server metadata determines the account's wire principal type.
-- Artifact Keeper uses only the current API contract, tested against 1.11.1.
-  Omitted `api-profile` means `current`; explicit `legacy` must fail during
-  backend initialization before API calls. Do not restore the removed 1.5.1
-  fallback, retry writes with another schema, or hide failed catalog reads
-  behind an empty result. Image 1.0.6 is the last release supporting 1.5.1.
-- Preserve normalization of stored user-typed service-account grants on current
-  servers. Their stored representation is distinct from supporting the old API.
-- Resource names, IDs, group membership, and actual authorization enforcement
-  are distinct concepts. Permission CRUD does not prove content authorization.
-- State-provider changes must preserve other backends' native target hierarchies
-  and permission structures. Keep provider and backend examples consistent.
-- Artifact Keeper uses flat `access.allowed_cidrs` (filesystem:
-  `attributes.allowed_cidrs`). Do not copy Ranger's nested `conditions` structure
-  into Artifact Keeper declarations; only the HTTP adapter uses the server's
-  `conditions` JSON envelope.
-- Scope is the full permission collection returned by the configured instance,
-  with no preserve-unmanaged mode. Preserve every target type, including unknown
-  types addressed by UUID. Resolve artifacts by repository and full path plus
-  optional version, never basename; system/global use the nil UUID. Group
-  grants do not create groups or manage membership. Anonymous is read-only on
-  repository/project. Preserve all physical permission IDs when normalizing
-  duplicates so revocation removes every matching representation.
-
-### Elasticsearch
-
-- Elasticsearch uses the official Java client 9.2.3 with SDK types confined to
-  its client adapter. Preserve `index: pattern` / `permissions.indices`; cluster
-  declarations use `cluster: "*"`, `permissions.cluster` and optional existing
-  `roles`. Validate privilege and role references before writes. Never edit
-  referenced shared/built-in role definitions or manage built-in users.
-- Elasticsearch defaults to `authoritative`, removing undeclared assignments only for users in
-  current access, identity or accepted checkpoint scope. Identity-only ensure must work;
-  generated passwords are creation-only and must not reset manual passwords.
-  Private CA configuration must retain hostname verification and remain local
-  to the backend client. Release persistent client resources on shutdown.
-- Reject the removed `managed` mode. Keep the connecting administrative user
-  outside authoritative identity/access scope.
-- Generated roles are deterministic per backend ID/principal with verified
-  ownership metadata; reject collisions. Union direct grants and existing role
-  assignments, preserve user profile/enabled fields, and never delete accounts.
-  `principal-mode: ensure` is still required for account creation; explicit
-  identity declarations default to ensure true and may opt out with false.
-  Use one writer per overlapping role/user scope, especially in authoritative
-  mode; there is no conditional native-user role-assignment update.
+- [Ranger](pact-ranger/README.md) derives policy fields from the actual
+  ServiceDef and owns the whole configured service. Verify deny, masking,
+  filtering, schedules and override behavior with the compiler tests.
+- [PostgreSQL](pact-postgresql/README.md) covers database-wide direct ACLs,
+  PUBLIC, selected default categories and explicit ownership. Preserve exact
+  selector exceptions, creator bindings, membership scope and final cleanup.
+  See [the scenarios](pact-postgresql/docs/scenarios.md).
+- [Artifact Keeper](pact-artifact-keeper/README.md) owns the full collection.
+  Preserve native IDs, principal types, service-account compatibility and
+  flat CIDR declarations. Test content access independently of permission CRUD.
+- [Elasticsearch](pact-elasticsearch/README.md) owns adopted users' complete
+  role assignments. Preserve profile fields, shared role definitions, generated
+  role ownership and client-local CA trust with hostname verification.
+- [Grafana](pact-grafana/README.md) owns direct permissions on selected
+  objects. Verify organization, object UID, user ID and inherited access.
 
 ## Verification
 
-- Follow `DIAGNOSTICS.md` for phase events, backend/native action details, levels,
-  correlation, timings, truthful counts and credential masking. Backend-specific
-  details belong in plugin logs; core supplies common lifecycle events.
-- Lost-response/partial-write recovery and retry are required backend scenarios,
-  including recovery to the latest source declaration after failed writes.
-  Test completeness for every catalog the plugin reads, not merely pagination:
-  later-page errors, duplicates, malformed envelopes, inconsistent totals and
-  premature termination must fail before writes. Native SQL/SDK catalogs need
-  equivalent fail-closed coverage without inventing pagination they do not use.
-- `TESTING.md` is the canonical backend test checklist (B01–B12 and applicable
-  C01–C05), suite inventory and coverage/gap map. Keep its concrete test
-  references and module README aligned with changes. Run
-  `python integration/scripts/check-test-contract.py` to catch stale file/method
-  references and unlisted test classes; it does not verify assertion semantics.
-- Use JDK 21 with preview enabled by the Maven configuration. On Windows, use a
-  real JDK `JAVA_HOME` if the default Java shim cannot run the build.
-- Run focused compiler, resolver, client, and backend tests for changed behavior:
-  `mvn -B -pl <changed-modules> -am test`. Run `mvn -B test` for shared changes.
-- Cover name/ID equivalence, ambiguity and missing references before writes,
-  pagination, idempotency, revocation, and partial-failure recovery.
-- Compiler/model tests cover invalid and unsupported fields, hierarchy,
-  privilege combinations, backend-ID mismatch and deterministic aggregation.
-  Diff tests cover create/update/delete/no-op, empty state, duplicates, ownership
-  collisions, scope boundaries and each optional preservation mode.
-- Recovery tests cover read-only preview, partial writes, lost responses,
-  retries with the latest source, restart, cleanup, checkpoint failures,
-  successful peers and irreversible identity or password changes.
-- Adapter/config/plugin tests cover request/response mapping, pagination,
-  authentication, errors/timeouts, SQL/URL handling, secret redaction, defaults,
-  ServiceLoader discovery and client shutdown/initialization failure cleanup.
+- Follow the [diagnostic contract](docs/development/diagnostics.md) and
+  [test matrix](docs/development/testing.md) including B01–B12 and applicable
+  C01–C05. Update test references and module docs together.
+- Verify complete catalogs and zero writes on incomplete reads. Exercise
+  lost responses, partial writes, restart with changed source, final cleanup
+  and independent peer outcomes. Check effective access separately from CRUD.
+- Use JDK 21 with a real JDK `JAVA_HOME`. Run `mvn -B -pl <changed-modules> -am test`
+  for focused changes and `mvn -B test` for shared changes.
+- Run `python integration/scripts/check-test-contract.py` to catch missing
+  test classes and stale references. Review assertion semantics separately.
 - Live tests are opt-in (`-Dpact.integration=true`). Use only disposable services
   and separate Compose project names for server versions; never downgrade a test
   database or run destructive fixture cleanup against a shared/production system.
-- A full backend IT run includes Ranger HDFS/Ozone/Trino/Kafka, Artifact Keeper,
-  PostgreSQL, and Elasticsearch. Distinguish it from focused Artifact Keeper IT.
-  Ranger scenarios verify its API/ServiceDefs without running the four target
-  applications. Full Maven live-suite runs also include Kubernetes tests.
-- Exercise final-reference cleanup using accepted checkpoints. PostgreSQL
-  revokes managed grants on release and retains identities and owners.
-  The Compose filesystem E2E covers Ranger, Artifact Keeper, PostgreSQL and
-  Elasticsearch. Elasticsearch checks real read/write enforcement, a privilege
-  update, an unrelated index boundary, empty-state revocation and generated-role
-  deletion. Its uniquely named user/indices are fixture setup/cleanup; filesystem
-  input still has no identity parser.
-- The `kubernetes` Compose profile verifies named Artifact Keeper declarations
-  through a real disposable k3s API and checks persisted status across separate
-  controller JVMs. It requires the `current` profile and an empty, dedicated
-  integration CRD; never substitute a user's working Kubernetes cluster.
-- Current-profile enforcement tests use independent TCP peers for CIDR checks,
-  real artifact downloads for project boundaries, and a one-shot HTTP fault
-  after a successful write for recovery. Artifact-only grants in 1.11.1
-  do not satisfy the repository download gate; preserve that distinction.
-- Update module documentation and tests together. State what was executed and
-  what was skipped; do not claim enforcement that was only tested through CRUD.
+- Follow the [live test guide](docs/development/integration-tests.md) for
+  fixture versions, isolation, credentials and cleanup. Use only a dedicated,
+  empty integration CRD. Never substitute a user's Kubernetes cluster.
+- Distinguish focused checks, the backend suite, filesystem E2E and Kubernetes
+  tests. Ranger API tests do not establish target application enforcement.
+  Preserve the Artifact Keeper 1.11.1 artifact-only download limitation.
 - For documentation-only changes, verify paths, examples and consistency with
   source/tests; a full Maven/live run is unnecessary. For code changes, report
   exact commands, outcomes, skipped live scenarios and remaining limitations.
+
+## Documentation
+
+- Start at [the documentation index](docs/README.md). Keep shared guides in
+  `docs/` and each plugin contract in its module README. Put supporting
+  examples in that module's `docs/` directory and link them from the README.
+- Use English and neutral examples. Verify all examples that change grants
+  on disposable services. Run `python integration/scripts/check-docs.py`
+  and the test inventory check when moving pages.
 
 ## Workspace and releases
 

@@ -1,0 +1,13 @@
+accesses:
+  - principal: analyst
+    resource:
+      backendId: reporting
+      target:
+        database: warehouse
+        schema: reports
+        table: sales
+    attributes:
+      permissions:
+        database: [CONNECT]
+        schema: [USAGE]
+        table: [SELECT, UPDATE]

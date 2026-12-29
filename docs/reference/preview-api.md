@@ -36,7 +36,7 @@ lookup and cross-namespace opt-in rules apply to all declarations remaining
 after edits. The report excludes Secret contents but can expose reference
 metadata. Protect the preview process and its files with the same care as
 the controller because PostgreSQL preview uses the backend's configured database
-credential. [Kubernetes state provider](../pact-kubernetes/README.md)
+credential. [Kubernetes state provider](../../pact-kubernetes/README.md)
 
 ## Request
 
@@ -97,7 +97,7 @@ The example shows cleanup of a previously tracked database. The PACT 14
 response drops top-level `sql`, `complete` and `incompleteReasons` and replaces
 per-unit `changes`, `warnings` and `complete` with `preview`. A successful
 observation can include uncertain effects. Never execute the text as a script.
-[PostgreSQL preview limitations](../pact-postgresql/README.md#read-only-sql-preview)
+[PostgreSQL preview limitations](../../pact-postgresql/README.md#read-only-sql-preview)
 
 Errors return JSON such as `{"error":"invalid_request"}`.
 

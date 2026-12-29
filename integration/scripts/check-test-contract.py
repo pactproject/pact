@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check TESTING.md's test inventory and named Java test references (stdlib only)."""
+"""Check docs/development/testing.md's test inventory and named Java test references (stdlib only)."""
 
 from pathlib import Path
 import re
@@ -7,7 +7,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DOCUMENT = ROOT / "TESTING.md"
+DOCUMENT = ROOT / "docs/development/testing.md"
 
 
 def main() -> int:
@@ -18,7 +18,7 @@ def main() -> int:
     for label, target in re.findall(r"\[([^\]\n]+)\]\(([^)\n]+)\)", text):
         if "://" in target or target.startswith("#"):
             continue
-        path = (ROOT / target.split("#", 1)[0]).resolve()
+        path = (DOCUMENT.parent / target.split("#", 1)[0]).resolve()
         if not path.is_file():
             errors.append(f"Missing linked file: {target}")
             continue
@@ -37,13 +37,13 @@ def main() -> int:
 
     actual = {path.resolve() for path in ROOT.glob("pact-*/src/test/java/**/*Test.java")}
     for path in sorted(actual - listed):
-        errors.append(f"Test class missing from TESTING.md: {path.relative_to(ROOT)}")
+        errors.append(f"Test class missing from docs/development/testing.md: {path.relative_to(ROOT)}")
     for path in sorted(listed - actual):
         errors.append(f"Listed test is outside the module test inventory: {path.relative_to(ROOT)}")
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"TESTING.md: {len(actual)} test classes, {references} valid test references")
+    print(f"docs/development/testing.md: {len(actual)} test classes, {references} valid test references")
     return 0
 
 

@@ -1,11 +1,53 @@
-# PACT Grafana backend
+# Grafana
 
-`pact-grafana` manages existing users' direct folder/dashboard permissions in
-one Grafana organization. Users must first sign in through OIDC so their
-Grafana account and organization membership exist. PACT does not create or
-delete users, change passwords, link authentication providers, change
-organization roles, manage teams/membership, or create folders/dashboards.
-Explicit identities fail with the shared checked unsupported-feature error.
+[Documentation](../docs/README.md) · [Configuration](#configuration) · [Access examples](#access-examples) · [Identity reconciliation](#identity-reconciliation) · [Testing](#testing)
+
+Manage direct permissions on folders and dashboards in one organization.
+Users must exist in the organization. Account provisioning and sign-in
+belong to your identity provider. PACT does not change passwords, organization
+roles, team membership or the objects themselves.
+
+## Grant ownership contract
+
+The only reconciliation mode is `authoritative` (the default). The scope is
+the set of current objects and verified bindings retained for cleanup. For
+each such object PACT replaces its entire direct ACL: undeclared user, team
+and Viewer/Editor role entries are removed, including manually added entries.
+Objects outside that scope are not changed. There is no preserve-unmanaged
+mode. Use one writer for overlapping scopes; Grafana's ACL replacement has
+no conditional revision check.
+
+Removing the final declaration clears that object's direct ACL; accounts,
+folders, dashboards and organization roles remain. Folder permissions are
+inherited by descendants. Clearing a dashboard's direct ACL does not remove
+access inherited from its parent, team membership, or administrator status.
+Managing a folder's ACL therefore affects effective descendant access without
+putting the descendants' own direct ACLs in write scope. This plugin cannot
+restrict Prometheus queries or provide data-source/metric tenant isolation.
+
+## Configuration
+
+```yaml
+backends:
+  - id: monitoring
+    type: grafana
+    config:
+      endpoint: https://grafana.example
+      token: ${GRAFANA_TOKEN}
+      org-id: "1"
+      reconciliation-mode: authoritative
+      timeout-seconds: "30"
+      page-size: "1000"
+```
+
+Use an organization Admin service-account token for complete organization-user,
+folder/dashboard and ACL reads and ACL writes. The token must belong to the
+configured positive `org-id`; PACT verifies `/api/org` before reconciliation.
+An organization-scoped service-account token does not require server-admin
+Basic credentials. Keep token privileges independent of reconciled ACLs.
+Unknown keys and unsupported modes fail initialization. HTTPS uses JVM trust
+and hostname verification; this version has no backend-specific CA option.
+A reverse-proxy base path is supported. Redirects are not followed.
 
 ## Access contract
 
@@ -39,7 +81,7 @@ may contain spaces and `/`; dashboard titles are not split into path segments.
 Missing/ambiguous references fail; no fuzzy result or first match is adopted.
 Names and equivalent UIDs normalize to identical canonical typed resources
 within the current catalog. Named selectors are resolved again on subsequent
-reconciliations, as described in the ownership boundary below.
+reconciliations, as described in the ownership boundary above.
 
 ## Access examples
 
@@ -85,48 +127,6 @@ accesses:
       permissions: [View]
 ```
 
-## Configuration
-
-```yaml
-backends:
-  - id: monitoring
-    type: grafana
-    config:
-      endpoint: https://grafana.example
-      token: ${GRAFANA_TOKEN}
-      org-id: "1"
-      reconciliation-mode: authoritative
-      timeout-seconds: "30"
-      page-size: "1000"
-```
-
-Use an organization Admin service-account token for complete organization-user,
-folder/dashboard and ACL reads and ACL writes. The token must belong to the
-configured positive `org-id`; PACT verifies `/api/org` before reconciliation.
-An organization-scoped service-account token does not require server-admin
-Basic credentials. Keep token privileges independent of reconciled ACLs.
-Unknown keys and unsupported modes fail initialization. HTTPS uses JVM trust
-and hostname verification; this version has no backend-specific CA option.
-A reverse-proxy base path is supported. Redirects are not followed.
-
-## Grant ownership contract
-
-The only reconciliation mode is `authoritative` (the default). The scope is
-the set of current objects and verified bindings retained for cleanup. For
-each such object PACT replaces its entire direct ACL: undeclared user, team
-and Viewer/Editor role entries are removed, including manually added entries.
-Objects outside that scope are not changed. There is no preserve-unmanaged
-mode. Use one writer for overlapping scopes; Grafana's ACL replacement has
-no conditional revision check.
-
-Removing the final declaration clears that object's direct ACL; accounts,
-folders, dashboards and organization roles remain. Folder permissions are
-inherited by descendants. Clearing a dashboard's direct ACL does not remove
-access inherited from its parent, team membership, or administrator status.
-Managing a folder's ACL therefore affects effective descendant access without
-putting the descendants' own direct ACLs in write scope. This plugin cannot
-restrict Prometheus queries or provide data-source/metric tenant isolation.
-
 ## Provisioning the permission-manager service account
 
 Create a service account in the organization PACT will reconcile, assign its
@@ -156,25 +156,15 @@ write or lost response, reconcile current declarations against live ACLs.
 Kubernetes can schedule these passes with `reconciliation-interval-millis`.
 See the UID and selector rules below for rename and replacement behavior.
 
-The B12 regression suite also replaces a dashboard or login between preparation
-and apply. Grafana has durable object UIDs and numeric user IDs, so those races
-require fresh preparation with zero ACL writes. A retry resolves the current
-name/login, while an explicit old UID never follows a same-titled replacement.
-Live scenarios verify the replacement's real read/denial and revocation; fake
-scenarios additionally characterize unchanged-core skip versus startup repair.
+A dashboard or login replacement detected before writing blocks that ACL
+update. A retry resolves the current name or login. An explicit UID never
+follows a same-titled replacement.
 
 ## Identity reconciliation
 
-Unlike the PostgreSQL backend, this plugin does not implement identity
-reconciliation. Non-empty `spec.identities` is rejected, including
-`ensure: false`. Use existing users in the configured organization.
-
-OIDC owns account registration and authentication. A missing user must first
-sign in to Grafana, after which the declaration can be retried.
-Removing an access never deletes
-an account. Passwords and OIDC associations are never read or changed.
-Organization roles remain controlled by your Grafana/OIDC setup. Granting
-folder/dashboard rights does not lower an organization administrator's access.
+The plugin rejects `spec.identities`, including `ensure: false`.
+Use existing organization users. With OIDC, a user may need to sign in
+before the first grant.
 
 ## API compatibility and operations
 
@@ -183,18 +173,7 @@ The adapter targets the documented legacy HTTP API available in Grafana
 `/api/folders/:uid/permissions`, and `/api/dashboards/uid/:uid/permissions`.
 These APIs are deprecated in Grafana 13 but remain available; there is no
 write-schema fallback. Compatibility with other versions requires testing.
-The test execution record is reported separately; API documentation is not
-evidence of live authorization enforcement.
-
-The transport uses JDK 21 `HttpClient` and the distribution's existing Jackson
-version, adding no new runtime dependencies. The official
-[Foundation SDK](https://github.com/grafana/grafana-foundation-sdk) builds
-resource definitions; it is not an ACL HTTP client. The published
-[AppNexus Java client API](https://appnexus.github.io/grafana-api-java-client/com/appnexus/grafana/client/GrafanaClient.html)
-does not expose folder/dashboard ACL methods. Grafana's official
-[OpenAPI HTTP client](https://github.com/grafana/grafana-openapi-client-go)
-is for Go. A generated Java OpenAPI client remains an option if this narrow
-HTTP surface grows.
+The adapter uses JDK 21 `HttpClient` and the distribution's Jackson libraries.
 
 Search catalogs are paginated using `limit` and `page`, including an empty
 terminal page. Duplicate IDs, malformed rows, later-page failures, and a
@@ -207,13 +186,10 @@ catalog edits require a retry. HTTP connect/request timeouts are bounded by
 After a lost response, read the current ACL before retrying a replacement.
 `close()` releases the HTTP client without permission or identity mutations.
 
-## Unit reconciliation (v14)
+## Unit reconciliation
 
-`GrafanaBackendFactory.create` accepts the same configuration. Supply
-the complete aggregate of access declarations for the configured backend ID.
-Explicit identities and standalone empty resource scopes are unsupported.
-The backend groups all sources by typed UID (`folder/<uid>`, `dashboard/<uid>`).
-Each key has a unit with its own binding and permissions.
+Each typed UID (`folder/<uid>` or `dashboard/<uid>`) has one unit across
+all declarations. Standalone empty resource scopes are unsupported.
 Each pass starts with a fresh catalog. For an active object whose accepted
 binding and live direct ACL both match, one ACL read suffices. Adoption,
 binding changes, cleanup and drift repair require a second check after
@@ -226,10 +202,8 @@ cleanup object, possible matches of its selectors and all active selectors,
 and their ancestors. This includes duplicate titles in other branches.
 Changes confined to unrelated folder details are checked on the next full
 pass. Broad selectors with many candidates can still require all folders.
-Changed desired selectors
-or login IDs block writes even when the merged permissions match.
-A changed cleanup selector blocks that unit. Each replacement is verified.
-Preview never writes. Concurrent changes after a read may need another pass.
+Changes to desired selectors or login IDs block writes even when the
+merged ACL matches. PACT verifies each replacement.
 
 The backend scope uses normalized endpoint and verified organization ID.
 DNS aliases and replacements at the same address cannot be detected.
@@ -242,17 +216,15 @@ requires an explicit current declaration for that replacement before releasing
 the former binding.
 An endpoint or organization change blocks reuse of a checkpoint.
 
-After acceptance a lost response still permits cleanup of a verified selector.
-A changed cleanup selector blocks that unit. Independent folders can succeed.
-No Grafana API revision guards the gap
-between a read and a replacement. Keep a single writer per organization.
+A lost response still permits cleanup of a verified selector. A changed
+cleanup selector blocks that unit. Independent folders can succeed.
 
 ## Testing
 
 Run `mvn -B -pl pact-grafana -am test` with JDK 21 and preview support. The
 compiler, resolver, backend, HTTP and provider tests cover the common contract;
-see [TESTING.md](../TESTING.md) for concrete references and limitations.
+see [test inventory](../docs/development/testing.md) for concrete references and limitations.
 Live tests are opt-in and must use a disposable instance; see
-[INTEGRATION_TESTS.md](../INTEGRATION_TESTS.md). Fixture-created local test
+[integration tests](../docs/development/integration-tests.md). Fixture-created local test
 users stand in for already registered OIDC users and do not add user creation
 to the backend. OIDC account linking itself is outside this plugin's scope.

@@ -1,9 +1,13 @@
-# PACT backend development guide
+# Develop a backend
 
-This guide describes how to design, implement, review, and operate a PACT
-backend plugin. It is intended for PACT operators, maintainers, and coding
-agents. A backend changes authorization in an external system: its ownership
-boundary and failure behavior must be designed before implementation.
+Start with the permissions the service should own. Document how it handles
+the first declaration, final removal and a lost response. Then choose a
+delivery model.
+
+- [Build an external plugin](#build-an-external-plugin) in your own repository.
+- [Include a plugin in the PACT image](#include-a-backend-in-the-pact-distribution)
+  when contributing to the bundled distribution.
+- [Review a change](#human-review-checklist) against a disposable service.
 
 ## PACT 14 plugin contract
 
@@ -19,8 +23,8 @@ binary signature.
   pass. Use the checkpoint to retain bindings and cleanup scope across crashes.
 - Keep preview read-only. Report failures with safe diagnostics for the
   contributing origins. Successful peers remain applied on failure.
-- Use [UnitEngine](pact-core/README.md) for the checkpoint lifecycle and
-  [the migration guide](docs/run-14.ru.md) for deployment requirements.
+- Use [UnitEngine](../../pact-core/README.md) for the checkpoint lifecycle and
+  [installation](../operations/installation.md) for deployment requirements.
 
 ## Common baseline and backend-specific decisions
 
@@ -70,12 +74,6 @@ backend's behavior.
    that supports reads, writes, and cleanup. Document it alongside
    configuration.
 
-Ownership markers (for example labels or grantor identities) are useful for
-opt-in preservation and for reliable diffs, but the default still treats the
-configured scope as the source of truth. Explain destructive consequences
-prominently and test both default full-scope behavior and any
-preserve-unmanaged opt-in.
-
 ## External deletion, recreation and reference lifetime
 
 Objects and principals can be renamed, moved, deleted or recreated between
@@ -90,7 +88,7 @@ name need an explicit contract rather than an invented durable ID.
 Distinguish the following cases:
 
 - Missing required or ambiguous desired references fail before permission and
-  identity writes. PostgreSQL vNext object selectors can match zero objects in
+  identity writes. PostgreSQL object selectors can match zero objects in
   a confirmed database, including selectors with exact names. Missing required
   databases or roles still fail. Create external targets or principals only
   where the backend explicitly supports it and the declaration authorizes it.
@@ -102,8 +100,8 @@ Distinguish the following cases:
   established, return a checked, actionable error rather than guess.
 - Missing previous targets must not block cleanup in authorized scope when
   the native API supports it. Backends can retain recoverable old/attempted
-  scopes when their documented write boundary permits it. PostgreSQL vNext
-  never writes to a database released by the current source.
+  scopes when their documented write boundary permits it. PostgreSQL cleans up the last reference in the confirmed database before
+  releasing its checkpoint. A missing or replaced database blocks cleanup.
 - Failed, filtered, incomplete or malformed catalogs do not prove deletion.
   Require complete authoritative reads and service-account privileges; errors
   stop writes. Distinguish exact not-found responses from authorization and
@@ -117,7 +115,7 @@ Every pass checks live state. Kubernetes can schedule additional passes via
 `reconciliation-interval-millis` and reads current declarations and Secrets.
 Log backend ID, native object/permission IDs, target
 type and phase so aggregated-state failures are distinguishable from the event
-that exposed them. The required lifecycle matrix is B12 in [TESTING.md](TESTING.md).
+that exposed them. The required lifecycle matrix is B12 in [test inventory](testing.md).
 
 ## Recommended module structure
 
@@ -172,118 +170,125 @@ without parsing it.
 
 Return `Optional.of(checkpoint)` from apply. Return `Optional.empty()` only after
 confirming cleanup or establishing that the target has left managed scope.
-A failed read cannot establish absence. See [the engine contract](pact-core/README.md).
-## Plugin wiring
+A failed read cannot establish absence. See [the engine contract](../../pact-core/README.md).
 
-For a new backend:
+## Build an external plugin
 
-1. Add its Maven module to the root aggregator and configure its dependency on
-   `pact-api`.
-2. Implement `BackendFactory.type()` and `create(id, config)`. Validate
-   required configuration there; do not create connections until needed unless
-   startup validation requires it.
-3. Register the factory in
-   `src/main/resources/META-INF/services/io.github.pactproject.api.BackendFactory`
-   with its fully qualified class name.
-4. Keep configuration keys and example YAML in the module README.
-5. Keep the backend id (the instance selected by state) distinct from the
-   plugin type (the implementation selected by configuration). Support
-   multiple instances of the same type without hard-coded backend ids.
+You can keep your backend in a separate Maven project. PACT loads ordinary
+JARs through [PluginLoader](../../pact-app/src/main/java/io/github/pactproject/app/plugin/PluginLoader.java).
+The following steps target PACT 14, JDK 21 and Maven. Use the same release
+for development and deployment. Rebuild and test when upgrading.
 
-Use the existing Ranger or PostgreSQL factory and ServiceLoader registration
-as working examples.
+### Compile against the release
+
+From a checkout of the `image-v14` tag, install the parent POM, SPI and API
+into your local Maven repository. Run this step in CI too if the build uses
+a fresh repository.
+
+```sh
+mvn -B -pl pact-api -am install
+```
+
+In your plugin project, target Java 21 and enable preview for compilation
+and tests. Add this dependency to your POM. It brings in `pact-spi`
+transitively. The released image supplies both libraries at runtime.
+
+```xml
+<dependency>
+  <groupId>io.github.pactproject</groupId>
+  <artifactId>pact-api</artifactId>
+  <version>14</version>
+  <scope>provided</scope>
+</dependency>
+```
+
+### Register a factory
+
+1. Implement [BackendFactory](../../pact-api/src/main/java/io/github/pactproject/api/BackendFactory.java).
+   Give `type()` a unique value such as `compute`. Validate configuration in
+   `create(id, config)`. Each call creates an independent instance.
+2. Implement [Backend](../../pact-spi/src/main/java/io/github/pactproject/spi/Backend.java)
+   for [PactState](../../pact-api/src/main/java/io/github/pactproject/api/PactState.java).
+   Start with [SimpleUnit](../../pact-spi/src/main/java/io/github/pactproject/spi/SimpleUnit.java)
+   if a fresh read and a stable key suffice to recover from any interrupted
+   write. Otherwise choose a [typed checkpoint](../../pact-core/README.md#choosing-the-checkpoint).
+3. Create `src/main/resources/META-INF/services/io.github.pactproject.api.BackendFactory`.
+   Put the fully qualified class name, for example `org.example.compute.ComputeFactory`,
+   on its own line. Check that the descriptor is in the packaged JAR.
+4. Document the deletion boundary, configuration keys and a working example
+   for each provider you support. Test two different instance IDs of the same
+   type. Declarations reference the configured ID, such as `compute-east`.
+
+### Load the JAR in the released image
+
+Build your project with `mvn -B package`. For a plugin with no additional
+runtime dependencies, a Dockerfile in the plugin project can be this small.
+Replace the example JAR name with your build output.
+
+```dockerfile
+FROM ghcr.io/pactproject/pact:14
+COPY --chown=10001:10001 target/compute-1.0.jar /opt/pact/plugins/
+```
+
+The loader scans only top-level JARs. All plugins share a class loader
+whose parent provides the application libraries. Supply extra runtime
+dependencies alongside your JAR and check for conflicting versions.
+Mounting a whole directory over `/opt/pact/plugins` hides the bundled
+providers and backends.
+
+Prepare a [checkpoint database](../../pact-store/README.md#install) and an
+[application configuration](../operations/installation.md#configuration-and-execution).
+Use the [filesystem provider](../../pact-filesystem/README.md). Configure a
+backend with type `compute`, ID `compute-east` and a declaration for that ID. Put the
+files in `lab/`, use an absolute snapshot path under `/etc/pact/` and
+make them readable by UID 10001. Use disposable services reachable from
+the container. Forward any additional credentials required by your plugin.
+
+```sh
+docker build -t compute-pact:local .
+docker run --rm -v "$PWD/lab:/etc/pact:ro" -e PACT_STORE_PASSWORD \
+  compute-pact:local pact-preview /etc/pact/config.yaml /opt/pact/plugins compute-east
+```
+
+Check that preview reports the expected changes without writes. On the
+disposable target, apply the same input twice, restart with the same store
+and remove the final declaration. Verify real access and cleanup at the service.
+
+## Include a backend in the PACT distribution
+
+Follow the same factory and registration steps. Add the module to the root
+[POM](../../pom.xml). In the [Dockerfile](../../Dockerfile), include the module in the
+runtime dependency loop **and** copy its plugin JAR into `/dist/plugins`.
+Add a test configuration to [CheckUnitFactories.java](../../integration/scripts/CheckUnitFactories.java).
+The script checks only the types listed there. From the repository root,
+with JDK 21 and the build stage's distribution at `/dist`, run
+
+```sh
+java --enable-preview --source 21 -cp '/dist/lib/*' integration/scripts/CheckUnitFactories.java /dist/plugins
+```
+
+This checks discovery and unused instances without connecting to a target.
+For local checks of module boundaries, run
+`python integration/scripts/check-module-isolation.py` with JDK 21.
+The [PostgreSQL ACL module](../../pact-postgresql-policy/README.md) is an example of an
+independently testable policy implementation. Run
+`mvn -pl pact-postgresql-policy test` and include its JAR on the runtime
+classpath when assembling the PostgreSQL backend manually.
 
 ## Testing requirements
 
-Follow [DIAGNOSTICS.md](DIAGNOSTICS.md) for the common logging contract. Require
-partial-write and lost-response tests, including restart with changed source.
-Catalog tests must establish complete results for every collection endpoint or
-native catalog, plus zero writes after a failed/incomplete read. A successful
-two-page example alone does not establish that contract.
+Use the [test contract](testing.md#required-backend-scenarios) for B01–B12
+and applicable C01–C05. Update the module README, tests and coverage map
+together. Run `python integration/scripts/check-test-contract.py`.
 
-The canonical checklist, concrete test references, complete suite inventory and
-known coverage gaps are in [TESTING.md](TESTING.md). Meet B01–B12 and applicable
-C01–C05 for a new backend; when updating an existing one, add missing scenarios
-for the affected behavior and update its evidence/gap entries. Keep the module
-README, implementation and assertions in the same change. Validate references
-with `python integration/scripts/check-test-contract.py`.
-
-Tests should prove behavior and ownership, not just that the compiler returns
-an object:
-
-- **Compiler/model tests:** valid inputs, every supported privilege, unknown
-  fields and privileges, malformed targets, hierarchy and wildcard behavior,
-  deterministic aggregation, and backend-id mismatch.
-- **Diff/synchronizer tests:** create, update, delete, no-op, empty desired
-  state, full-scope deletion by default, opt-in preservation of unmanaged
-  objects, duplicate actual objects/name collisions, normalization, and stable
-  ordering where order matters.
-- **Unit and engine tests:** read-only preview, failure before and after begin,
-  independent peer success, restart from a checkpoint, reuse of a name by a
-  different physical target, final removal and irreversible side effects.
-- **Client tests:** request/response mapping, pagination, authentication,
-  timeouts, API errors, malformed responses, safe SQL/URL/identifier handling,
-  and confirmation that sensitive values are not logged.
-- **Plugin tests:** config validation, factory creation, and successful
-  ServiceLoader discovery.
-- **Live integration tests:** opt-in tests against a disposable isolated
-  service. Prove actual permission outcomes and ownership preservation, not
-  just API response shapes. Never run destructive tests against shared
-  production-like principals or resources.
-
-Use fakes for deterministic unit tests, but do not rely on a fake to establish
-that the real service's transaction, privilege inheritance, API defaults, or
-deletion semantics behave as expected. Keep live tests isolated and opt-in;
-follow the repository's `INTEGRATION_TESTS.md` guidance.
-
-## Coding-agent instructions
-
-An AI coding agent can help implement a backend, but it must not decide
-authorization semantics by guessing from API names or examples. Give it:
-
-- the written ownership and permission contract;
-- the exact scope and empty-state/deletion behavior;
-- allowed service versions, APIs, and privileges;
-- required transaction and irreversible-side-effect behavior;
-- security and least-privilege requirements;
-- the expected tests and any external integration environment.
-
-Ask the agent to inspect existing modules first, state which backend pattern
-it will follow, then implement a minimal end-to-end vertical slice. Require it
-to identify assumptions, external API uncertainties, all destructive
-operations, and any behavior it cannot test. Do not ask it to invent policy
-semantics or expand scope silently.
-
-Treat agent output as a proposed patch, not an approval. A human maintainer
-must review the contract and diff before merging and must own the production
-integration test.
+Use [disposable live services](integration-tests.md) to verify inheritance,
+ownership and effective access. Permission CRUD alone cannot establish
+enforcement.
 
 ## Human review checklist
 
-The maintainer responsible for the backend should verify:
-
-- default desired state mutates exactly the documented configured scope, and
-  removing declarations deletes stale state there as specified;
-- destructive default and any preserve-unmanaged opt-in are prominent in the
-  module README, config validation, and tests; nothing outside the configured
-  scope can be changed;
-- unknown and malformed input fails before mutation;
-- permission inheritance, wildcards, default grants, and principal existence
-  match the real service semantics;
-- partial failure, checkpoint recovery, retry and concurrent-writer behavior are
-  accurate and tested;
-- passwords, API tokens/keys and Authorization values are masked in logs,
-  exceptions, status and snapshots; non-secret SQL, HTTP details, principals,
-  resources and ACLs remain available for diagnosis (log readers are trusted as
-  administrators of all configured backends);
-- config and service-account permissions are least-privilege and documented;
-- tests prove full-scope deletion by default and unmanaged-state preservation
-  only when the opt-in is enabled, and run against the real service in an
-  isolated environment where semantics cannot be established by unit tests
-  alone;
-- all code paths, including cleanup and restart recovery, are covered and the
-  final diff contains no unrelated changes.
-
-For authorization-changing code, AI review, unit tests, and a successful build
-are useful evidence, but they do not replace an accountable human review of
-ownership, destructive behavior, and real-service semantics.
+Compare the documented scope with actual writes, including the first
+adoption, last removal and retry after a lost response. Check preservation
+modes only where supported. Verify service credentials have the minimum
+required privileges and that [diagnostics](diagnostics.md) mask secrets.
+Record any behavior that still needs a real-service test.

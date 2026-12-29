@@ -1,5 +1,7 @@
 # PostgreSQL direct ACL policy
 
+[Documentation](../docs/README.md)
+
 This Java 21 library has no runtime dependencies. The
 [PostgreSQL plugin](../pact-postgresql/README.md) supplies resolved grants,
 physical ACL entries and projected owner changes for one participating database.

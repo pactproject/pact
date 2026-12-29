@@ -1,5 +1,7 @@
 # PostgreSQL unit checkpoints
 
+[Documentation](../docs/README.md)
+
 The PACT 14 adapter implements `UnitStore` for one installation, backend and
 unit key at a time. A checkpoint contains a single accepted state. The adapter
 does not manage grants or store source declarations. Plugins must encode only
@@ -23,6 +25,15 @@ Supply a PostgreSQL JDBC driver and a dedicated auto-commit DataSource to
 timeouts and credentials. Each method borrows and closes one connection.
 No database transaction spans an external call.
 
+For a role named `writer`, run these grants after installing the schema.
+
+```sql
+GRANT USAGE ON SCHEMA pact_store TO writer;
+GRANT USAGE ON SEQUENCE pact_store.unit_revision TO writer;
+GRANT SELECT, INSERT ON pact_store.backend TO writer;
+GRANT SELECT, INSERT, UPDATE, DELETE ON pact_store.unit_state TO writer;
+```
+
 ## Recovery
 
 Bind each configured ID to a stable pair of backend type and physical scope.
@@ -33,7 +44,7 @@ the first mutation accepts the scope. A second put can narrow the scope
 after success. Remove a checkpoint only after verified cleanup.
 Revisions come from a noncycling sequence. Never reset it or reuse cached
 revisions after restoring a backup. This schema replaces the pilot with
-two payloads. See [migration notes](../docs/run-14.ru.md).
+two payloads. See [migration notes](../docs/operations/upgrades.md).
 
 A conflict or database failure stops the step. A lost response may follow
 a successful commit. Reload and reconcile fresh source and actual state

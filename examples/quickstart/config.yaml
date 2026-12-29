@@ -1,0 +1,16 @@
+stateStore:
+  installationId: quickstart
+  jdbcUrl: jdbc:postgresql://store:5432/postgres
+  username: postgres
+  password: local-store-only
+stateProvider:
+  type: filesystem
+  config:
+    path: "${SNAPSHOT}"
+backends:
+  - id: reporting
+    type: postgresql
+    config:
+      jdbc-url: jdbc:postgresql://target:5432/postgres
+      username: postgres
+      password: local-target-only

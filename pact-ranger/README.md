@@ -1,31 +1,6 @@
-# PACT Ranger backend
+# Apache Ranger
 
-## Experimental v14 entry point
-
-`RangerBackendFactory.create` supplies one SimpleUnit per service.
-Each pass reads the current service definition and policies.
-Use a stable endpoint per instance ID. The key includes service ID, type,
-and name. Discovery requires an exact name and numeric ID.
-The service GUID binds the instance in the store. A missing GUID blocks it.
-An unused instance is skipped. Removing the last declaration after adoption
-clears in-scope policies and retains users even after a lost first response. Explicit identities, empty
-per-source entries and standalone resource scopes are rejected.
-
-Registration reads the ServiceDef. Every reconciliation validates the aggregate
-against the current definition, even when declarations are unchanged.
-Preview lists policy changes and warns about possible user creation. Apply
-revalidates the service and definition, finishes the accepted service batch and reads
-policies back before confirmation. Run one writer and force reconciliation
-after external changes. Service IDs alone cannot detect endpoint replacement.
-Ranger 2.9 can omit empty `groups` and `roles` arrays on policy items.
-Comparison treats these omissions as empty lists for allow, deny, mask and
-row filter items. Non-empty groups and roles still participate in the diff.
-
-The policy catalog must identify the configured service on every policy. A missing or mismatched
-service blocks the entire pass before user or policy writes. Policy comparison
-includes allow and deny exceptions and additional resource maps. Since PACT does
-not declare these fields, existing non-empty values are removed when reconciling
-a policy to its declared form. Missing, null and empty arrays are equivalent.
+[Documentation](../docs/README.md) · [Configuration](#configuration) · [Access mapping](#access-mapping) · [Integration tests](#integration-tests)
 
 `pact-ranger` reconciles a PACT backend state with policy state in one Apache
 Ranger service. Each pass loads the configured Ranger ServiceDef and uses
@@ -44,6 +19,8 @@ are deleted, and a same-name policy may be updated to match PACT's desired
 policy. This is intentionally a service-wide, destructive scope; use a
 dedicated Ranger service for PACT or explicitly accept that PACT owns all its
 policies.
+
+## Configuration
 
 ```yaml
 backends:
@@ -170,6 +147,33 @@ Every pass checks unchanged declarations too. Kubernetes may schedule
 additional passes with `reconciliation-interval-millis`. Failures reading
 the service, definition or policy catalog stop writes.
 
+## Reconciliation and recovery
+
+`RangerBackendFactory.create` supplies one SimpleUnit per service.
+Each pass reads the current service definition and policies.
+Use a stable endpoint per instance ID. The key includes service ID, type,
+and name. Discovery requires an exact name and numeric ID.
+The service GUID binds the instance in the store. A missing GUID blocks it.
+An unused instance is skipped. Removing the last declaration after adoption
+clears in-scope policies and retains users even after a lost first response. Explicit identities, empty
+per-source entries and standalone resource scopes are rejected.
+
+Registration reads the ServiceDef. Every reconciliation validates the aggregate
+against the current definition, even when declarations are unchanged.
+Preview lists policy changes and warns about possible user creation. Apply
+revalidates the service and definition, finishes the accepted service batch and reads
+policies back before confirmation. Run one writer and force reconciliation
+after external changes. Service IDs alone cannot detect endpoint replacement.
+Ranger 2.9 can omit empty `groups` and `roles` arrays on policy items.
+Comparison treats these omissions as empty lists for allow, deny, mask and
+row filter items. Non-empty groups and roles still participate in the diff.
+
+The policy catalog must identify the configured service on every policy. A missing or mismatched
+service blocks the entire pass before user or policy writes. Policy comparison
+includes allow and deny exceptions and additional resource maps. Since PACT does
+not declare these fields, existing non-empty values are removed when reconciling
+a policy to its declared form. Missing, null and empty arrays are equivalent.
+
 ## Integration tests
 
 Policy catalog reads check all supported envelopes, duplicate IDs, changing
@@ -178,13 +182,13 @@ does not terminate the read. Without `totalCount`, PACT advances by the number
 of policies returned until it receives an empty page, even when the server
 caps the requested page size. Failed/incomplete reads stop before mutations.
 PACT verifies policy/API behavior; enforcement inside HDFS/Ozone/Trino/Kafka is
-Ranger's responsibility. See [DIAGNOSTICS.md](../DIAGNOSTICS.md) for logging.
+Ranger's responsibility. See [diagnostics](../docs/development/diagnostics.md) for logging.
 
 Unknown configuration keys now fail initialization. Use `service-name` to select
 the service; its type is read from Ranger, so a stale `service-type` key should
 be removed rather than retained as an ignored setting.
 
-See the [shared test contract and coverage map](../TESTING.md) for unit coverage,
+See the [shared test contract and coverage map](../docs/development/testing.md) for unit coverage,
 including pagination, lost-response recovery and safe error handling.
 Adapter errors retain HTTP status, operation and sanitized server/parser details.
 Passwords and authentication material are masked; users, resources and policies
@@ -197,5 +201,5 @@ creates a topic policy; each verifies service type, resource hierarchy,
 principal, access types, managed label, update, idempotence, and cleanup. These
 tests do not require the Ozone, Trino, or Kafka applications to be running.
 Use empty dedicated services outside disposable Compose fixtures. See
-[`INTEGRATION_TESTS.md`](../INTEGRATION_TESTS.md) for configuration and the
+[`docs/development/integration-tests.md`](../docs/development/integration-tests.md) for configuration and the
 local Compose setup.

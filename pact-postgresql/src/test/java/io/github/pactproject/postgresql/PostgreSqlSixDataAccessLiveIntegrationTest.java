@@ -30,7 +30,7 @@ import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** End-to-end reconciliation of the six DataAccess examples in SPEC-SCENARIOS.ru.md. */
+/** End-to-end reconciliation of the six DataAccess examples described in docs/scenarios.md. */
 @EnabledIfSystemProperty(named = "pact.sixcr.integration", matches = "true")
 @EnableKubernetesMockClient(crud = true)
 class PostgreSqlSixDataAccessLiveIntegrationTest {

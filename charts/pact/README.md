@@ -9,27 +9,23 @@ CRD. It does not create backend services or backend credentials.
 
 Chart 3 requires a State Store Secret and a provisioned schema before startup.
 Keep the existing CRD identity and backend IDs. Review the
-[deployment guide](../../docs/run-14.ru.md) and render the new chart with
+[upgrade guide](../../docs/operations/upgrades.md) and render the new chart with
 your values before replacing the old writer.
 
 ## Install
 
-Prepare the [checkpoint database](../../docs/run-14.ru.md) and create a
+Prepare the [checkpoint database](../../pact-store/README.md#install) and create a
 Secret named `pact-state-store` in the release namespace. Supply four keys
 `installationId`, `jdbcUrl`, `username` and `password`. Set
 `pact.stateStore.existingSecret` to use a different Secret. Keep the installation
 ID stable on upgrade. The pod reads the Secret through environment variables.
 
-Build and push the PACT image, then set `image.repository` and `image.tag` to
-the image available to the cluster:
+From the repository root, render your values before installing. The values
+must include your backend configuration and credential references.
 
-```powershell
-helm upgrade --install pact .\charts\pact `
-  --namespace pact-system `
-  --create-namespace `
-  --set image.repository=registry.example/pact `
-  --set image.tag=14 `
-  --values .\pact-values.yaml
+```sh
+helm template pact ./charts/pact --namespace pact-system --values ./pact-values.yaml
+helm upgrade --install pact ./charts/pact --namespace pact-system --create-namespace --values ./pact-values.yaml
 ```
 
 The chart's default image is `ghcr.io/pactproject/pact:14`. Set a repository
@@ -133,29 +129,17 @@ generated ConfigMap; inject them from Kubernetes Secrets using `extraEnv`.
 Unset references cause configuration loading to fail. Environment substitution
 is a PACT config-file feature and applies to all string values.
 
-DataAccess deletion proceeds independently of backend reconciliation. Deleting
-a resource while the controller is offline or restarting after failed cleanup
-can leave external grants. See the
-[provider lifecycle](../../pact-kubernetes/README.md#configuration).
+Kubernetes deletion can finish before backend cleanup. On restart PACT uses
+the [persisted bindings](../../pact-store/README.md) to retry cleanup against
+current declarations. Keep the backend configured until cleanup is verified.
+See the [provider lifecycle](../../pact-kubernetes/README.md#configuration-for-the-current-application).
 
 ## Backend CA certificates and init containers
 
 Use `extraVolumes` and `extraVolumeMounts` to mount an existing ConfigMap or
 Secret containing a CA bundle. Elasticsearch's `ca-certificate` points to the
 mounted PEM file; it configures only that backend client and preserves
-hostname verification. A complete values example is
-[`examples/elasticsearch-ca.yaml`](examples/elasticsearch-ca.yaml):
-
-```yaml
-extraVolumes:
-  - name: elasticsearch-ca
-    configMap:
-      name: elasticsearch-ca
-extraVolumeMounts:
-  - name: elasticsearch-ca
-    mountPath: /etc/pact-ca/elasticsearch
-    readOnly: true
-```
+hostname verification. See the [complete values example](examples/elasticsearch-ca.yaml).
 
 Set the backend's `ca-certificate: /etc/pact-ca/elasticsearch/ca.crt` and create
 the ConfigMap with a `ca.crt` key. CA rotation is picked up when the controller
@@ -216,18 +200,14 @@ RBAC that grants PACT access to Secrets.
 The chart runs one replica and does not expose a replica-count setting. The
 controller serializes events in a process-local queue and does not coordinate
 work across replicas. The Deployment uses a `Recreate` strategy to avoid
-overlapping old and new controllers during an update. The application has no
-HTTP health endpoint, so the chart does not configure liveness/readiness
-probes.
+overlapping old and new controllers during an update. See [health probes](#health-probes) for startup and readiness behavior.
 
 The pod runs as UID/GID 10001, drops Linux capabilities, disables privilege
 escalation, and uses a read-only root filesystem with a writable `/tmp`.
-Configure resource requests/limits and image pull secrets with the standard
-chart values.
 
 ## Values
 
-See `values.yaml` for the complete set of chart values. `rbac.create: false`
+See [values.yaml](values.yaml) for all settings. `rbac.create: false`
 and `serviceAccount.create: false` allow using externally managed Kubernetes
 RBAC and ServiceAccounts. `secretAccess.grants` creates one Role and
 RoleBinding per namespace entry; keep namespaces unique in the list.

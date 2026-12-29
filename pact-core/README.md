@@ -1,5 +1,7 @@
 # Reconciliation engine
 
+[Documentation](../docs/README.md)
+
 `UnitEngine` runs all PACT 14 backends. `UnitSession` is a test-only
 fixture for driving one backend through preview and successive passes.
 The caller supplies one installation ID, a shared UnitStore, a stable backend

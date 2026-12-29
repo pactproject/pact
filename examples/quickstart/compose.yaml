@@ -1,0 +1,39 @@
+x-db: &db
+  image: postgres:18-alpine
+  healthcheck:
+    test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+    interval: 2s
+    timeout: 3s
+    retries: 45
+
+services:
+  store:
+    <<: *db
+    environment:
+      POSTGRES_PASSWORD: local-store-only
+    volumes:
+      - ../../pact-store/src/main/resources/io/github/pactproject/store/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+  target:
+    <<: *db
+    environment:
+      POSTGRES_PASSWORD: local-target-only
+      POSTGRES_DB: warehouse
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+  pact:
+    image: ghcr.io/pactproject/pact:14
+    profiles: [cli]
+    depends_on:
+      store:
+        condition: service_healthy
+      target:
+        condition: service_healthy
+    environment:
+      SNAPSHOT: /lab/read.yaml
+    volumes:
+      - ./:/lab:ro
+    command: ["/lab/config.yaml", "/opt/pact/plugins"]
+
+networks:
+  default:
+    internal: true

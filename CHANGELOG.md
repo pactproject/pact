@@ -1,17 +1,16 @@
-# PACT 14
+# Changelog
 
-- Chart 3.0.0 requires a pre-provisioned PostgreSQL State Store and its Secret.
+## PACT 14
+
+- Chart 3.0.0 requires a pre-provisioned PostgreSQL store and its Secret.
   Keep installation and backend IDs stable. See the [chart guide](charts/pact/README.md).
-
-- Elasticsearch rejects `reconciliation-mode`. Declare all assignments before
-  startup, including shared roles for identity-only users. Grant the controller
-  cluster `monitor` for UUID checks. Pilot v1 user checkpoints require review.
-  See [Elasticsearch upgrade steps](pact-elasticsearch/README.md#upgrade-from-pact-12).
+- Elasticsearch rejects `reconciliation-mode` and requires cluster `monitor`.
+  Review [shared roles and pilot checkpoints](pact-elasticsearch/README.md#upgrade-from-pact-12).
 - Backends register units with the PACT 14 SPI. Rebuild every plugin.
   Unit preview returns display text. Apply returns an optional checkpoint.
 - `pact-preview` prints text and exits successfully even when the forecast
   includes warnings. HTTP consumers should read `units[id].preview`.
-  The [preview API](docs/pact-preview-api.md) no longer publishes a SQL script
+  The [preview API](docs/reference/preview-api.md) no longer publishes a SQL script
   or a machine-readable completeness flag.
 - Each pass checks live permissions. Successful units remain applied after
   peer failures. Recovery uses the current source and PostgreSQL checkpoints.
@@ -24,18 +23,18 @@
   **Removing the last database declaration now cleans up managed grants.**
   Roles and owners survive.
 
-Before upgrading from 12, read the [deployment guide](docs/run-14.ru.md)
-and [PostgreSQL scope rules](pact-postgresql/README.md).
+See [upgrading to PACT 14](docs/operations/upgrades.md) for the cutover
+sequence and service-specific checks.
 
-# PACT 13
+## PACT 13
 
-## Changes
+### Changes
 
 - PostgreSQL now resolves declaration selectors against consistent catalog plans,
   coordinates overlapping writers, and can preview the resolved state and SQL
   through `pact-preview` or its HTTP API. Preview remains read-only. Direct ACLs,
   ownership, identity and membership handling follow the updated PostgreSQL policy
-  contract; see `pact-postgresql/SPEC.ru.md` and the module README.
+  contract; see `pact-postgresql/README.md` and the module README.
 - Artifact Keeper repository and project selectors support wildcard names;
   matching remains scoped to the configured instance and valid selectors with no
   matches contribute no grants.
@@ -62,7 +61,7 @@ and [PostgreSQL scope rules](pact-postgresql/README.md).
   Native PostgreSQL default ACLs remain in place.
 
 
-## Upgrade from 12
+### Upgrade from 12
 
 Deploy image `13` with all bundled plugins rebuilt against API 13. Remove
 `finalizers-enabled` from Kubernetes provider configuration and Helm overrides;
@@ -72,7 +71,7 @@ DataAccess resources, pause GitOps, stop the old writer, retain identity Secrets
 remove only PACT's finalizer from verified terminating objects, wait for deletion,
 then recreate the entire declaration set before restarting the writer. Check
 current-generation Ready statuses and application access. The disposable
-[upgrade rehearsal](INTEGRATION_TESTS.md) covers startup with old applied snapshots.
+[upgrade rehearsal](docs/development/integration-tests.md) covers startup with old applied snapshots.
 
 Review PostgreSQL declarations against the current authoritative policy contract,
 particularly removed default-privilege and reconciliation options. Use an
@@ -82,9 +81,9 @@ module README and policy specification for the complete migration details.
 
 ---
 
-# PACT 12
+## PACT 12
 
-## Changes
+### Changes
 
 - PostgreSQL reconciles direct `USAGE` grants on the extension-provided
   `dblink_fdw` wrapper and developer-created foreign servers. PACT does not
@@ -97,7 +96,7 @@ module README and policy specification for the complete migration details.
 - PostgreSQL plugin is 1.0.4. Helm chart 1.2.1 defaults to image 12; other
   plugin versions are unchanged.
 
-## Upgrade from 11
+### Upgrade from 11
 
 Use the bundled PostgreSQL plugin rebuilt for this release. Review declarations
 that include `userMapping`: PACT 12 no longer creates, updates, or removes those
@@ -114,9 +113,9 @@ password.
 
 ---
 
-# PACT 11
+## PACT 11
 
-## Changes
+### Changes
 
 - Kubernetes supports opt-in periodic reconciliation through
   `reconciliation-interval-millis`, default `"0"` (disabled). `"300000"` enables
@@ -151,7 +150,7 @@ password.
 - Kubernetes plugin is 1.0.3. Helm chart 1.2.0 defaults to image 11; other plugin
   versions are unchanged.
 
-## Upgrade from 10
+### Upgrade from 10
 
 Use the bundled plugins rebuilt against API 11. Periodic behavior is disabled
 unless configured; filesystem remains one-shot. In Helm values, set
@@ -174,9 +173,9 @@ or guarantee deletion cleanup with finalizers disabled.
 
 ---
 
-# PACT 10
+## PACT 10
 
-## Changes
+### Changes
 
 - Kubernetes finalizers can be disabled with provider config
   `finalizers-enabled: "false"`. The default remains enabled. Opt-out removes
@@ -196,7 +195,7 @@ or guarantee deletion cleanup with finalizers disabled.
 - Shared backend contract B12 defines reference lifetime, typed identity,
   orphan cleanup, catalog failures, compensation and repair triggers. Lifecycle
   regressions now cover all backend native models, with concrete remaining
-  limits recorded in TESTING.md.
+  limits recorded in the [test inventory](docs/development/testing.md).
 - PostgreSQL validates desired grant/default/identity references before identity
   writes and rechecks them on apply. A removed previous database no longer blocks
   remaining-database cleanup; only exact native database-not-found is skipped.
@@ -207,7 +206,7 @@ or guarantee deletion cleanup with finalizers disabled.
   1.1.2 defaults to image `ghcr.io/pactproject/pact:10`. PostgreSQL is 1.0.3 and
   Ranger is 1.0.1; the other plugin versions remain unchanged.
 
-## Upgrade from 9
+### Upgrade from 9
 
 Rebuild/use the bundled plugins with PACT API 10. Declaration formats and
 authoritative scopes remain unchanged. Artifact Keeper can now remove orphan
@@ -228,9 +227,9 @@ revocation, reconcile an empty access declaration successfully before deletion.
 
 ---
 
-# PACT 9
+## PACT 9
 
-## Changes
+### Changes
 
 - The new Grafana backend reconciles existing users' direct folder/dashboard
   ACLs in one organization, through both filesystem and Kubernetes declarations.
@@ -254,7 +253,7 @@ revocation, reconcile an empty access declaration successfully before deletion.
   the recorded grantor lacks schema USAGE, without retaining extra schema access.
 - Helm chart 1.1.1 defaults to image `ghcr.io/pactproject/pact:9`.
 
-## Upgrade from 8
+### Upgrade from 8
 
 Review the complete desired declaration before restarting. Startup now performs
 real reconciliation even when YAML matches restored status: authoritative
@@ -276,7 +275,7 @@ Compensation restores only explicitly declared previous owners. A committed
 first owner assignment can survive compensation when previous ownership was
 unspecified. Original-owner snapshots are not stored.
 
-## Recovery limits
+### Recovery limits
 
 Startup reconciles the current source; it does not resume interrupted rollback.
 Repair is limited to scopes recoverable from current/restored declarations and

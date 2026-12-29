@@ -1,5 +1,23 @@
 # PACT integration tests
 
+## What runs on GitHub Actions
+
+Each integration job uses a GitHub-hosted Ubuntu runner and its own disposable
+Compose project. The workflows select jobs by event and changed paths.
+
+| Workflow | Services and coverage |
+| --- | --- |
+| [Filesystem E2E](../../.github/workflows/filesystem-e2e.yml) | Ranger Admin with the HDFS service definition, Artifact Keeper, PostgreSQL and Elasticsearch. Runs packaged plugins against successive filesystem snapshots. |
+| [Artifact Keeper](../../.github/workflows/artifact-keeper-compatibility.yml) | API and enforcement tests with Artifact Keeper, PostgreSQL, OpenSearch and proxy fixtures. A separate job uses k3s and Artifact Keeper for DataAccess lifecycle and restart tests. |
+| [Elasticsearch](../../.github/workflows/elasticsearch-integration.yml) | Elasticsearch with TLS and a test CA, plus build and Helm checks. |
+| [Grafana](../../.github/workflows/grafana-integration.yml) | Grafana API tests against a disposable instance. |
+
+The full five-backend live suite and both PACT 12 upgrade rehearsals are
+separate runs. Ranger tests do not start HDFS, Ozone, Trino or Kafka.
+[Image publication](../../.github/workflows/publish-image.yml) runs on the release
+tag independently of the integration jobs on master. Check those jobs before
+pushing a release tag.
+
 ## PostgreSQL dblink pass-through
 
 This focused suite starts two disposable PostgreSQL 18 clusters with TCP SCRAM
@@ -66,7 +84,7 @@ password logins, effective access, owners, native defaults and PUBLIC revocation
 The evidence directory includes controller logs and before/after catalogs.
 
 To rehearse a migration that replaces the resources and starts with empty
-controller history, build vNext from the current source and run:
+controller history, build PACT 14 from the current source and run:
 
 ```powershell
 python integration/scripts/rehearse-postgresql-v12-upgrade.py --recreate --project pact-upgrade-postgresql-recreate --vnext-image pact:postgresql-upgrade-vnext --evidence (Join-Path $env:TEMP pact-upgrade-postgresql-recreate-evidence)
@@ -76,12 +94,12 @@ In this disposable test, both writers are off during the replacement. The
 runner requests deletion and verifies that the six old UIDs are terminating
 with their PACT 12 finalizers still present. It removes only the PACT finalizer
 from each verified terminating resource, then waits for all six deletions.
-It creates the entire replacement declaration set before starting vNext,
+It creates the entire replacement declaration set before starting PACT 14,
 verifies fresh UIDs and empty status, and compares database catalogs across the
 writer gap. On startup it checks the seven checkpoints, the same
 password logins and requested access, revocation of selected undeclared
 `PUBLIC` grants seeded before the writer gap, and preservation of native
-default ACLs. Finally it stops vNext and verifies deletion completes without
+default ACLs. Finally it stops PACT 14 and verifies deletion completes without
 a writer or additional catalog changes. The replacement path applies
 authoritative ACLs in all databases referenced by the new declarations.
 
@@ -112,67 +130,20 @@ revocation, and retry after an injected client-boundary error
 following a successful real ACL write. This focused suite does not run the
 other backend or Kubernetes API live environments described below.
 
-The shared requirements, test inventory and coverage limits are in
-[TESTING.md](TESTING.md). A default Maven pass skips the opt-in live suites;
-report executed service/profile versions separately from source coverage.
+## Isolation and cleanup
 
-Live integration tests are disabled by default. They connect to explicitly
-configured external test services and should only run against isolated
-resources:
+Live tests are opt-in. Use disposable services and supply credentials through
+environment variables. Never run these fixtures against a shared installation.
+See the [test inventory](testing.md) for individual assertions and coverage gaps.
 
-- A dedicated Kubernetes namespace and a separate `DataAccess` CRD with no
-  non-test objects in any namespace, because the provider watches that CRD
-  cluster-wide. The CRD must preserve unknown fields in `spec.resources` and
-  in `status.errors`.
-- Dedicated Ranger services for HDFS, Ozone, Trino, and Kafka. The integration
-  tests reconcile all policies, including any defaults, and leave the services
-  empty. Outside disposable Compose fixtures, start with empty services.
-  The tests create or reuse the
-  configured test user; that Ranger user is retained after the test. No Ozone,
-  Trino, or Kafka application is required: tests validate Ranger policy
-  creation against the live ServiceDefs and policy API.
-- A dedicated Artifact Keeper instance with no existing permissions, plus a
-  pre-created test user and at least two repositories. Artifact Keeper
-  reconciliation lists and synchronizes permissions for the whole instance.
-  The service-account test leaves its uniquely named service account in place;
-  the test removes its permission, revokes its test token, and deletes the
-  uniquely named private repository it creates to verify effective access.
-- A disposable PostgreSQL 18 cluster and a superuser login. The PostgreSQL
-  live test creates a uniquely named temporary database and role, applies
-  grants to those objects, and drops both afterward.
-  Recovery cases exercise retries using the current declaration.
-  Role membership cases in `PostgreSqlLiveIntegrationTest` verify direct grants
-  across grantors, allowlist boundaries, actual inheritance and `SET` behavior,
-  and validation on PostgreSQL 16 or later.
-  `PostgreSqlOwnershipLiveIntegrationTest` also verifies explicit owners through
-  both provider formats, dependent sequences, native DDL/SECURITY DEFINER,
-  selectors against final owners, independent database outcomes, retained first
-  assignments and startup reconciliation on PostgreSQL 18. It uses the same
-  disposable PostgreSQL environment variables and is included in the backend runner.
-  `PostgreSqlRandomizedAclLiveIntegrationTest` uses that same environment for
-  fixed-seed, independently modeled ACL transitions. It logs the seed and
-  checks final-reference release and explicitly scoped revocation.
-- A disposable Elasticsearch 9.2.3 cluster with Security API administration
-  credentials. Live tests create unique native users, custom roles and indices
-  with test documents. They verify actual read/write and cluster authorization,
-  exact role reconciliation, existing/built-in role assignments, account
-  passwords, validation before writes and retry after partial failure. Cleanup
-  removes only their uniquely generated users, roles and indices.
-  `docker compose down -v` removes the dedicated local Elasticsearch data
-  volume.
-- A disposable Grafana 13.3.0 instance. Its tests create unique users, an Admin
-  service account/token, folders and dashboards, and remove only those fixture
-  IDs. The main Compose `tests` profile includes this service and the backend
-  live runner includes `GrafanaLiveIntegrationTest`. The standalone command
-  above is useful when the other backend services are not needed.
-
-Ranger tests own every policy in each dedicated service. The
-Artifact Keeper test returns its dedicated instance to the initially empty
-permission state. Its service-account integration test retains the generated
-account because Artifact Keeper does not expose user deletion through this
-backend. The Kubernetes test deletes its temporary custom resource.
-Do not point these tests at production or shared instances. Credentials are
-read from environment variables and are not written to the repository.
+| Fixture | Prerequisites and side effects |
+| --- | --- |
+| Kubernetes | Dedicated namespace and cluster-wide empty test CRD preserving unknown fields in `spec.resources` and `status.errors`. Tests delete their temporary resources. |
+| Ranger | Empty HDFS, Ozone, Trino and Kafka services. Tests remove **all policies**, including defaults, and retain the test user. Only the Ranger API and ServiceDefs are exercised. |
+| Artifact Keeper | Empty permission collection, an existing user and at least two repositories. Cleanup removes grants, revokes the test token and deletes the private test repository. The generated service account remains. |
+| PostgreSQL | Disposable PostgreSQL 18 cluster with a superuser. Tests create and drop temporary databases and roles. The randomized ACL suite logs its seed. |
+| Elasticsearch | Dedicated 9.2.3 cluster with Security API administration. Tests remove fixture users, roles and indices. Compose `down -v` removes the data volume. |
+| Grafana | Dedicated 13.3.0 instance. Tests remove fixture users, Admin service account/token, folders and dashboards by ID. |
 
 ## Configuration
 
@@ -290,52 +261,15 @@ docker compose --env-file .\integration\.env -f .\integration\compose.yaml `
   --profile tests run --rm backend-live-tests
 ```
 
-This runner executes the Elasticsearch live test alongside the Ranger,
-Artifact Keeper, and PostgreSQL tests. Elasticsearch test users, custom roles
-and indices are generated uniquely for each scenario and removed afterward;
-built-in roles and other users' assignments are not changed.
+The `tests` profile covers all five backends. For PostgreSQL the suite checks
+both an explicitly empty in-scope policy and [cleanup after final removal](../../pact-postgresql/README.md#final-database-cleanup)
+using the accepted database binding. See the [external lifecycle matrix](testing.md#external-lifecycle-matrix-b12)
+for rename, recreation and recovery scenarios.
 
-Artifact Keeper CI tests the current API contract against 1.11.1 in its own
-fresh disposable database. It tests service-account creation, private repository
-access, idempotency, and revocation, plus permission CRUD for repository,
-artifact, project, group, system, global, and an unfamiliar target type. CIDR
-round trips and group/anonymous principal checks are always included.
-These generic CRUD tests do not assert artifact-level content enforcement.
-`ArtifactKeeperEnforcementLiveIntegrationTest` adds current-profile download
-checks: two independent TCP peers exercise permitted/denied CIDRs, alternating
-requests detect IP-insensitive authorization caching, and forged forwarding
-headers must not bypass the restriction. Named project grants allow content in
-two assigned repositories while denying an unrelated project's content;
-revocation denies subsequent downloads. A separate 1.11.1 characterization test
-confirms that an artifact-only grant does not pass the repository download gate.
-It must not be interpreted as successful per-artifact authorization.
-The lost-response scenario forwards real HTTP calls and injects one 503
-after a successful permission deletion. A new reconciliation reads the
-remaining permissions and converges on the current declaration.
-
-The repository selector enforcement case starts with an empty wildcard match,
-creates a private matching repository, and verifies that a forced pass discovers
-it. Overlapping `*` and `?` selectors combine into one permission. Removing
-one selector preserves the remaining download access, the nonmatching private
-repository stays denied, and removing the final selector revokes the grant and
-blocks downloads.
-
-The recreation enforcement case deletes a private repository and recreates it
-with the same key and a new ID. Downloads must be denied before repair.
-A pass with unchanged input repairs access and checks name/ID equivalence and
-revocation. Fake-client tests separately force orphan/duplicate rows independent
-of native cascade deletion.
-
-B12 live scenarios also recreate Grafana dashboard/login IDs and verify access
-and revocation; replace Ranger physical policy IDs in all four ServiceDefs;
-drop/recreate PostgreSQL table/role OIDs under the same names and distinguish
-a missing database from unmatched object selectors between preparation and
-application. Elasticsearch scenarios recreate index/user names while verifying native name semantics,
-outside-index denial and revocation. The PostgreSQL previous-database case
-requires a disposable cluster and verifies cleanup only in the database with
-a remaining reference.
-These scenarios are included by the existing live class selectors; no user's
-Grafana, database, Ranger service or Elasticsearch cluster may be substituted.
+Artifact Keeper 1.11.1 distinguishes permission CRUD from content enforcement.
+An artifact-only grant does **not** open the repository download gate.
+See [target semantics](../../pact-artifact-keeper/README.md#target-semantics)
+for download, project inheritance, CIDR and lost-response checks.
 
 The enforcement suite requires `current`. Its CIDR scenario additionally needs
 `PACT_IT_ARTIFACT_KEEPER_ALLOWED_PROBE_URL`,
@@ -397,24 +331,12 @@ docker compose --env-file .\integration\.env -f .\integration\compose.yaml `
   --profile e2e run --rm pact-e2e
 ```
 
-The end-to-end command applies desired and empty state through the same
-`PactApplication` instance with persistent checkpoints in pact_checkpoints. Use a fresh Compose
-volume so PostgreSQL initializes the checkpoint schema. The test verifies
-direct ACL revocation both for an empty privilege set in a referenced database
-and after reapplying CONNECT and removing the final database reference.
-It also checks cleanup of Artifact Keeper permissions and all Ranger service policies.
-The Elasticsearch fixture creates a unique native user and two indices outside
-the declaration. It verifies denial before apply, read-only access in the
-declared index, denied access in the other index, a declarative update allowing
-writes, and denial after empty-state cleanup. The test also verifies removal of
-generated roles/assignments while the user and documents still exist, then
-deletes its fixture user/indices. Fixture markers in `e2e/desired-state.yaml`
-are expanded by `PactE2E.java` before the filesystem provider reads the file;
-this does not add identity or environment-variable parsing to that provider.
-The `filesystem-e2e.yml` workflow runs the same Compose path against all four
-backends on relevant pull requests and master pushes.
-The PostgreSQL Maven live test runs as part of the `tests` profile and creates
-its own temporary database and identity on the Compose PostgreSQL service.
+Use a fresh volume so PostgreSQL initializes `pact_checkpoints`. The
+[filesystem E2E](testing.md#other-test-entry-points-and-execution) applies
+successive snapshots through one application instance. `PactE2E.java`
+expands fixture markers and creates the Elasticsearch user and indices.
+The filesystem provider itself accepts neither identities nor environment
+variable substitutions in the snapshot.
 
 ## Kubernetes to Artifact Keeper E2E and process restart
 
@@ -431,34 +353,12 @@ docker compose --env-file integration/.env -p pact-k8s-it -f integration/compose
   --profile kubernetes down -v
 ```
 
-`KubernetesArtifactKeeperLiveIntegrationTest` sends public DataAccess YAML
-through a real Kubernetes API, watch controller, core, and Artifact Keeper.
-The fixture uses arbitrary backend ID `packages`, mixed human and `svc-*`
-subjects, named repositories/projects/groups, a qualified artifact path, and
-flat `allowed_cidrs`. It checks persisted status, exact target/principal UUIDs,
-wire restrictions, an API update, and revocation of all grants after deletion.
-The second scenario restarts the controller JVM with the current source,
-checks that all five accesses retain their physical permission IDs and
-then deletes the resource to verify cleanup.
-
-Periodic reconciliation cases enable a short fixture-only interval and replace
-the AK repository while two unchanged DataAccess resources request identical
-grants. They verify repair to new native IDs without a spec/generation/UID or
-process change.
-
-The project-selector scenario submits a `type: project` wildcard through
-DataAccess YAML with the arbitrary backend ID `packages`. It starts with no
-matches, discovers projects created later on a periodic pass, merges overlapping
-wildcard grants, revokes only the project no longer selected, and leaves an
-unrelated project untouched. This scenario checks live permission CRUD; project
-content inheritance is covered separately by
-`ArtifactKeeperEnforcementLiveIntegrationTest`.
-
-Lifecycle cases also recreate the repository key with a new native ID, delete
-the DataAccess and recreate the same Kubernetes name with a new UID.
-An overlapping-declarations case checks that a second declaration keeps
-access when the first disappears. Cleanup assertions wait for a
-successful, complete empty permission catalog.
+`KubernetesArtifactKeeperLiveIntegrationTest` checks named targets, mixed
+principals and CIDRs through a real API and controller. It verifies stable
+permission IDs across a JVM restart, replacement IDs after recreation,
+periodic repair with unchanged overlapping declarations and final cleanup.
+Project wildcard checks exercise permission CRUD. The separate enforcement
+suite verifies downloads.
 
 The tests create and remove only their dedicated
 `integration.pactproject.github.io` CRD and namespace when absent, and require

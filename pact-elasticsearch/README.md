@@ -1,12 +1,23 @@
-# PACT Elasticsearch backend
+# Elasticsearch
+
+[Documentation](../docs/README.md) · [Reconciliation scope](#reconciliation-scope) · [Backend configuration](#backend-configuration) · [Kubernetes declarations](#kubernetes-declarations) · [Testing](#testing)
 
 `pact-elasticsearch` reconciles native users' index and cluster privileges and
 existing role assignments. It uses the official Java API client 9.2.3 and is
 tested against Elasticsearch 9.2.3. The existing index declaration format and
 generated role names remain compatible.
 
-For task-oriented DataAccess examples, account/password management, privilege
-selection and revocation, see the [operator guide (Russian)](OPERATOR_GUIDE.ru.md).
+## Reconciliation scope
+
+PACT 14 is authoritative for each native username in current accesses,
+identities or an accepted checkpoint. The exact set of assignments is the
+union of declared existing roles and the owned role for direct privileges.
+An identity alone with no grants clears all assignments. Removing the last
+declaration clears assignments and deletes only the verified generated role.
+Accounts, profile fields, enabled state, shared role definitions and users
+outside this scope are preserved.
+
+[Operator recipes](docs/recipes.md) · [Passwords](#account-passwords-and-recovery) · [Upgrade](#upgrade-from-pact-12)
 
 ## Backend configuration
 
@@ -111,15 +122,7 @@ accesses:
       roles: [monitoring_user]
 ```
 
-## Reconciliation scope
-
-PACT 14 is authoritative for each native username in current accesses,
-identities or an accepted checkpoint. The exact set of assignments is the
-union of declared existing roles and the owned role for direct privileges.
-An identity alone with no grants clears all assignments. Removing the last
-declaration clears assignments and deletes only the verified generated role.
-Accounts, profile fields, enabled state, shared role definitions and users
-outside this scope are preserved.
+## Lifecycle and upgrades
 
 ### Upgrade from PACT 12
 
@@ -166,24 +169,14 @@ Kubernetes identity uses that Secret for creation and rotates an existing
 password when its source or resource version changes. Configure Secret read
 RBAC separately as described by the Helm chart. Checkpoints and status never contain password values.
 
-Each pass checks live roles and assignments. A failure leaves successful
-writes in place. The next pass resolves current references and compares the
-live roles again. Preserve user profiles and enabled state. New accounts
-survive failed applies and previous passwords cannot be recovered.
-Elasticsearch has no
-conditional user role-assignment update: use one writer per scope and avoid
-concurrent external changes to the same users/managed roles. An authoritative
-backend must not overlap user scope with another writer.
+Account creation and password changes survive later failures. Elasticsearch
+has no conditional role-assignment update. Use one writer per user and
+generated role.
 
 ## PACT 14 unit reconciliation
 
-`ElasticsearchBackendFactory.create` accepts per-source, instance-scoped
-`PactState` declarations through `ElasticsearchUnits`. The unit path
-aggregates all grants and requires exclusive identity ownership. It registers
-independent `user/<username>` units, including removed usernames
-from the store. User validation failures are local. Execution failures
-leave completed peers intact. Submit current declarations on every retry.
-
+One `user/<username>` unit handles all declarations for a user, including
+cleanup after removal. A failure for one user leaves successful peers intact.
 Each user unit holds its input and any resolved credential for one pass.
 Each pass checks live accounts, generated roles and referenced shared roles.
 Users share one lazy privilege catalog for validation. With a matching
@@ -193,12 +186,11 @@ still require fresh inspection after `begin`, as do writes. These inspections
 share a second lazy privilege catalog. Writes are verified against live state.
 Concurrent changes after a read may need another pass.
 
-The v14 account also needs cluster monitor access to read GET / and its
-cluster_uuid. The installation reserves this UUID for one ID.
+The installation reserves the cluster UUID for one backend ID.
 Checkpoint v2 stores endpoint, username and an optional confirmed Secret
 reference and version. Before rotation the unit clears the credential
 confirmation. An interrupted write therefore requires another rotation
-from the current Secret. No role history is needed for cleanup.
+from the current Secret, even on a return to the last confirmed version.
 A v1 pilot checkpoint blocks reconciliation before writes. Do not relabel
 or discard it. With the writer stopped, inventory every adopted username
 and outstanding cleanup with the previous build before a reviewed cutover.
@@ -210,43 +202,14 @@ them and verifies generated role definitions and native assignments by
 reading them back. Before assigning roles the unit rereads shared references
 and checks the generated role's ownership and definition. Before rotating a
 password it verifies the expected profile and assignments. A conflicting
-change retains the previous recovery information. Identical replacement profiles cannot be
-distinguished by username, and reads and writes are separate requests, so
-the single-writer requirement still applies.
-An accepted user's final removal clears assignments even after an interrupted
-first write. Generated roles require matching ownership metadata.
-
-Accounts survive cleanup. Passwords cannot be read back. Successful credential
-requests are acknowledged by Elasticsearch. After an uncertain rotation PACT
-reasserts the latest explicit Secret, even on a return to the last confirmed
-version. No plaintext enters preview or checkpoints.
-Generated passwords are creation-only.
+change retains recovery information. Identical replacement profiles cannot
+be distinguished by username. After adoption, even an interrupted first
+write can lead to assignment cleanup.
 
 ## Testing
 
-Restart tests exercise persisted user scope and the latest declaration.
-Incomplete built-in privilege catalogs fail before writes. See
-[DIAGNOSTICS.md](../DIAGNOSTICS.md) for phase/action diagnostics and safe counts.
-
-See the [shared test contract and coverage map](../TESTING.md) for required
-backend scenarios and the limits of current evidence. Foreign backend IDs are
-rejected. Unchanged declarations still trigger a live comparison.
-
-```powershell
-mvn -B -pl pact-elasticsearch -am test
-```
-
-Unit and local HTTP/HTTPS tests cover compilation, exact assignments, validation
-before writes, idempotency, account creation/rotation, ownership races,
-retry, custom CA trust and hostname verification. Opt-in
-`ElasticsearchLiveIntegrationTest` verifies real index and cluster enforcement,
-shared/built-in assignments, scope boundaries, manual and Secret passwords,
-retry after a successful server write, and private CA trust. See the
-[integration guide](../INTEGRATION_TESTS.md#focused-elasticsearch-923-with-tls)
-for the disposable Elasticsearch 9.2.3 TLS stack.
-
-The [filesystem application E2E](../INTEGRATION_TESTS.md#local-docker-compose-stack)
-also exercises real plugin discovery, read-only grants, a declarative update to
-allow writes, denial in another index, and empty-state revocation through the
-same application instance. It checks generated-role removal before deleting its
-unique fixture user/indices. This path runs in `.github/workflows/filesystem-e2e.yml`.
+Run `mvn -B -pl pact-elasticsearch -am test` for local checks.
+See [test coverage](../docs/development/testing.md#pact-elasticsearch),
+the [9.2.3 TLS fixture](../docs/development/integration-tests.md#focused-elasticsearch-923-with-tls)
+and the [filesystem E2E](../docs/development/integration-tests.md#local-docker-compose-stack)
+for live enforcement, revocation and cleanup.
