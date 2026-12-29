@@ -33,6 +33,10 @@ public final class ArtifactKeeperState {
         );
     }
 
+    public boolean containsUserId(String id) {
+        return users.keySet().stream().anyMatch(existing -> existing.equalsIgnoreCase(id));
+    }
+
     public ArtifactKeeperApiUser userByUsername(String username) {
         return unique(users.values().stream()
                 .filter(user -> user.username().equals(username))

@@ -8,7 +8,6 @@ pact:
         password: ${ES_PASSWORD}
         ca-certificate: /etc/pact-ca/elasticsearch/ca.crt
         principal-mode: ensure
-        reconciliation-mode: authoritative
 extraEnv:
   - name: ES_PASSWORD
     valueFrom:

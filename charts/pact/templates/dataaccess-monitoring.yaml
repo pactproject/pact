@@ -27,6 +27,15 @@ data:
                   labelName: phase
                   path: [status, phase]
                   list: [Error, Ready, Pending]
+            - name: dataaccess_error_generation
+              help: Generation at which a DataAccess error was observed
+              each:
+                type: Gauge
+                gauge:
+                  path: [status, errors]
+                  labelsFromPath:
+                    backend: [backend]
+                  valueFrom: [observedGeneration]
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -43,11 +52,14 @@ spec:
     - name: pact.dataaccess
       rules:
         - alert: PactDataAccessError
-          expr: kube_customresource_status_phase{customresource_group={{ .Values.dataAccess.group | quote }},customresource_version={{ .Values.dataAccess.version | quote }},customresource_kind="DataAccess",phase="Error"} == 1
+          expr: |
+            kube_customresource_status_phase{customresource_group={{ .Values.dataAccess.group | quote }},customresource_version={{ .Values.dataAccess.version | quote }},customresource_kind="DataAccess",phase="Error"} == 1
+            or
+            max without (backend) (kube_customresource_dataaccess_error_generation{customresource_group={{ .Values.dataAccess.group | quote }},customresource_version={{ .Values.dataAccess.version | quote }},customresource_kind="DataAccess"}) >= 0
           for: {{ .Values.monitoring.dataAccessErrorAlert.for }}
           labels:
             severity: {{ .Values.monitoring.dataAccessErrorAlert.severity | quote }}
           annotations:
-            summary: 'PACT DataAccess {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.name }}" }} is in Error phase'
-            description: 'DataAccess {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.name }}" }} has status.phase=Error.'
+            summary: 'PACT DataAccess {{ "{{ $labels.namespace }}" }}/{{ "{{ $labels.name }}" }} has errors'
+            description: 'Inspect status.errors or the legacy status.lastError on the DataAccess.'
 {{- end }}

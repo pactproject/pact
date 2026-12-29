@@ -25,6 +25,10 @@ public final class ArtifactKeeperCompiler {
     }
 
     public static List<ArtifactKeeperPermission> compile(PactState state) {
+        return compile(state, false);
+    }
+
+    public static List<ArtifactKeeperPermission> compile(PactState state, boolean requireActions) {
         List<ArtifactKeeperPermission> permissions = new ArrayList<>();
 
         for (Access access : state.accesses()) {
@@ -45,6 +49,9 @@ public final class ArtifactKeeperCompiler {
             validateCidrs(cidrs);
 
             if (actions.isEmpty()) {
+                if (requireActions) {
+                    throw new IllegalArgumentException("Artifact Keeper access requires non-empty actions");
+                }
                 continue;
             }
 

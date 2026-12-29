@@ -7,12 +7,29 @@
     <parent>
         <groupId>io.github.pactproject</groupId>
         <artifactId>pact</artifactId>
-        <version>13</version>
+        <version>14</version>
     </parent>
 
     <artifactId>pact-core</artifactId>
 
     <dependencies>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-core-api</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-spi</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
         <dependency>
             <groupId>io.github.pactproject</groupId>
             <artifactId>pact-api</artifactId>
@@ -36,4 +53,24 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>${maven.jar.plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>unit-test-fixtures</id>
+                        <phase>process-test-classes</phase>
+                        <goals><goal>test-jar</goal></goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/test-fixtures</outputDirectory>
+                            <includes><include>**/UnitSession.class</include></includes>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
 </project>

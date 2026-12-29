@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.github.pactproject</groupId>
         <artifactId>pact</artifactId>
-        <version>13</version>
+        <version>14</version>
     </parent>
 
     <artifactId>pact-kubernetes</artifactId>
@@ -17,6 +17,13 @@
             <groupId>io.github.pactproject</groupId>
             <artifactId>pact-core</artifactId>
             <version>${pact.api.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-core</artifactId>
+            <version>${pact.api.version}</version>
+            <type>test-jar</type>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -65,5 +72,4 @@
     <properties>
         <fabric8.version>7.6.1</fabric8.version>
     </properties>
-
 </project>

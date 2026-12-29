@@ -1,3 +1,32 @@
+# PACT 14
+
+- Chart 3.0.0 requires a pre-provisioned PostgreSQL State Store and its Secret.
+  Keep installation and backend IDs stable. See the [chart guide](charts/pact/README.md).
+
+- Elasticsearch rejects `reconciliation-mode`. Declare all assignments before
+  startup, including shared roles for identity-only users. Grant the controller
+  cluster `monitor` for UUID checks. Pilot v1 user checkpoints require review.
+  See [Elasticsearch upgrade steps](pact-elasticsearch/README.md#upgrade-from-pact-12).
+- Backends register units with the PACT 14 SPI. Rebuild every plugin.
+  Unit preview returns display text. Apply returns an optional checkpoint.
+- `pact-preview` prints text and exits successfully even when the forecast
+  includes warnings. HTTP consumers should read `units[id].preview`.
+  The [preview API](docs/pact-preview-api.md) no longer publishes a SQL script
+  or a machine-readable completeness flag.
+- Each pass checks live permissions. Successful units remain applied after
+  peer failures. Recovery uses the current source and PostgreSQL checkpoints.
+- Kubernetes reports errors in `status.errors`. Old snapshots are ignored.
+  Unroutable declarations identify the blocked pass in status and logs.
+  Helm enables HTTP probes on pod port 8081 by default.
+- Ranger rejects `managed-only`. Review the whole service before upgrade,
+  including default policies. Undeclared policies are removed.
+- PostgreSQL reconciles managed defaults and existing objects together.
+  **Removing the last database declaration now cleans up managed grants.**
+  Roles and owners survive.
+
+Before upgrading from 12, read the [deployment guide](docs/run-14.ru.md)
+and [PostgreSQL scope rules](pact-postgresql/README.md).
+
 # PACT 13
 
 ## Changes

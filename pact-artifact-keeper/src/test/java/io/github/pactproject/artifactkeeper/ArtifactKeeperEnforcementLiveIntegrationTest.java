@@ -1,5 +1,7 @@
 package io.github.pactproject.artifactkeeper;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -9,8 +11,6 @@ import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiPermission;
 import io.github.pactproject.artifactkeeper.client.ArtifactKeeperHttpClient;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.ApplyException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -39,19 +39,19 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
     @Test
-    void startupRebindsRecreatedRepositoryWithoutTransferringOldGrantAndRevocationStillEnforces() throws Exception {
+    void reconciliationRebindsRecreatedRepositoryWithoutTransferringOldGrantAndRevocationStillEnforces() throws Exception {
         try (var fixture = new Fixture()) {
             String repo = fixture.repository(null);
             String token = fixture.serviceAccountToken();
             var desired = state(fixture.principal, Map.of("name", repo), Set.of("read"), null);
-            var core = new PactCore(List.of(fixture.backend));
+            var core = fixture.backend;
             core.apply(desired);
             var oldGrant = fixture.permissions().getFirst();
             fixture.assertDownload(repo, token, true);
 
             fixture.api("DELETE", "/api/v1/repositories/" + repo, null);
             var afterDeletion = fixture.permissions();
-            fixture.backend.prepareTransaction(desired, desired);
+            fixture.backend.preview(desired);
             assertEquals(afterDeletion, fixture.permissions(), "Preparation must leave grants untouched");
             String newId = fixture.api("POST", "/api/v1/repositories", Map.of(
                     "key", repo, "name", repo, "format", "generic", "repo_type", "local", "is_public", false))
@@ -60,19 +60,13 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
             fixture.api("PUT", "/api/v1/repositories/" + repo + "/artifacts/app.bin", Map.of("fixture", "content"));
             fixture.assertDownload(repo, token, false);
             core.apply(desired);
-            assertEquals(afterDeletion, fixture.permissions(), "Equal declarations do not repair external drift after startup");
-            fixture.assertDownload(repo, token, false);
-
-            var restarted = new PactCore(List.of(fixture.backend));
-            restarted.restoreAppliedState(desired);
-            restarted.apply(desired);
             var current = fixture.permissions().getFirst();
             assertEquals(1, fixture.permissions().size());
             assertEquals(newId, current.targetId());
             fixture.assertDownload(repo, token, true);
             fixture.backend.apply(state(fixture.principal, Map.of("type", "repository", "id", newId), Set.of("read"), null));
             assertEquals(List.of(current), fixture.permissions(), "Equivalent IDs must preserve the grant");
-            restarted.apply(PactState.empty());
+            core.apply(PactState.empty());
             fixture.assertDownload(repo, token, false);
         }
     }
@@ -84,7 +78,7 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
             String outside = fixture.repository(null);
             String token = fixture.serviceAccountToken();
             var wildcard = state(fixture.principal, Map.of("name", prefix + "-*"), Set.of("read"), null);
-            var core = new PactCore(List.of(fixture.backend));
+            var core = fixture.backend;
 
             core.apply(wildcard);
             assertTrue(fixture.permissions().isEmpty());
@@ -92,9 +86,6 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
             var overlapping = state(fixture.principal, Map.of("name", prefix + "-?"), Set.of("write"), null);
             fixture.assertDownload(match, token, false);
             core.apply(wildcard);
-            assertTrue(fixture.permissions().isEmpty());
-
-            core.reapply(wildcard);
             var readGrant = fixture.permissions().getFirst();
             assertEquals(List.of(readGrant), fixture.permissions());
             assertEquals(Set.of("read"), readGrant.actions());
@@ -193,7 +184,7 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
     }
 
     @Test
-    void coreCompensatesARealDeletionAfterOneHttpWriteFailsAndRestoresCidrs() throws Exception {
+    void retryRepairsARealDeletionAfterOneHttpWriteFailsAndRestoresCidrs() throws Exception {
         try (var fixture = new Fixture()) {
             String repo = fixture.repository(null);
             fixture.serviceAccountToken();
@@ -239,30 +230,33 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
             try {
                 var proxiedConfig = new ArtifactKeeperConfig(URI.create("http://127.0.0.1:" + proxy.getAddress().getPort()),
                         fixture.admin, 100, ArtifactKeeperApiProfile.CURRENT);
-                var core = new PactCore(List.of(new ArtifactKeeperBackend("registry",
-                        new ArtifactKeeperHttpClient(proxiedConfig), ArtifactKeeperApiProfile.CURRENT)));
-                core.restoreAppliedState(previous);
-                var desired = state(fixture.principal, Map.of("name", repo), Set.of("read", "write"), "10.20.0.0/16");
-                assertThrows(ApplyException.class, () -> core.apply(desired));
-                assertTrue(deleted.get(), "The injected failure must follow an actual server-side deletion");
-                assertFalse(inject.get(), "The HTTP fault must have been consumed");
-                assertEquals(3, events.size(), "One deletion, failed create, and compensating create expected");
-                assertTrue(events.get(0).startsWith("DELETE 2"));
-                assertEquals("POST 503", events.get(1));
-                assertTrue(events.get(2).startsWith("POST 2"));
-                var restored = fixture.permissions();
-                assertEquals(1, restored.size());
-                var grant = restored.getFirst();
-                assertNotEquals(snapshot.id(), grant.id(), "Compensation must recreate the deleted grant");
-                assertEquals(snapshot.principalId(), grant.principalId());
-                assertEquals(snapshot.principalType(), grant.principalType());
-                assertEquals(snapshot.targetId(), grant.targetId());
-                assertEquals(snapshot.targetType(), grant.targetType());
-                assertEquals(snapshot.actions(), grant.actions());
-                assertEquals(snapshot.conditions(), grant.conditions());
-                // Core must retain the previous logical state after failure and allow a subsequent retry.
-                core.apply(desired);
-                assertEquals(Set.of("read", "write"), fixture.permissions().getFirst().actions());
+                try (var core = new UnitSession(new ArtifactKeeperUnits("registry", proxiedConfig,
+                        new ArtifactKeeperHttpClient(proxiedConfig)))) {
+                    var desired = state(fixture.principal, Map.of("name", repo), Set.of("read", "write"), "10.20.0.0/16");
+                    assertThrows(io.github.pactproject.spi.BackendException.class, () -> core.apply(desired));
+                    assertTrue(deleted.get(), "The injected failure must follow an actual server-side deletion");
+                    assertFalse(inject.get(), "The HTTP fault must have been consumed");
+                    assertEquals(2, events.size());
+                    assertTrue(fixture.permissions().isEmpty());
+                    core.apply(desired);
+                    assertEquals(3, events.size());
+                    assertTrue(events.get(0).startsWith("DELETE 2"));
+                    assertEquals("POST 503", events.get(1));
+                    assertTrue(events.get(2).startsWith("POST 2"));
+                    var restored = fixture.permissions();
+                    assertEquals(1, restored.size());
+                    var grant = restored.getFirst();
+                    assertNotEquals(snapshot.id(), grant.id(), "Retry must recreate the deleted grant");
+                    assertEquals(snapshot.principalId(), grant.principalId());
+                    assertEquals(snapshot.principalType(), grant.principalType());
+                    assertEquals(snapshot.targetId(), grant.targetId());
+                    assertEquals(snapshot.targetType(), grant.targetType());
+                    assertEquals(Set.of("read", "write"), grant.actions());
+                    assertEquals(snapshot.conditions(), grant.conditions());
+                    // A further pass must preserve the new physical grant.
+                    core.apply(desired);
+                    assertEquals(List.of(grant), fixture.permissions());
+                }
             } finally { proxy.stop(0); }
         }
     }
@@ -295,8 +289,9 @@ class ArtifactKeeperEnforcementLiveIntegrationTest {
     private static final class Fixture implements AutoCloseable {
         final String url = required("PACT_IT_ARTIFACT_KEEPER_URL").replaceAll("/+$", "");
         final String admin = required("PACT_IT_ARTIFACT_KEEPER_TOKEN");
-        final ArtifactKeeperHttpClient client = new ArtifactKeeperHttpClient(new ArtifactKeeperConfig(URI.create(url), admin, 100, ArtifactKeeperApiProfile.CURRENT));
-        final ArtifactKeeperBackend backend = new ArtifactKeeperBackend("registry", client, ArtifactKeeperApiProfile.CURRENT);
+        final ArtifactKeeperConfig config = new ArtifactKeeperConfig(URI.create(url), admin, 100, ArtifactKeeperApiProfile.CURRENT);
+        final ArtifactKeeperHttpClient client = new ArtifactKeeperHttpClient(config);
+        final UnitSession backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         final ArrayDeque<String> cleanup = new ArrayDeque<>();
         String principal;
 

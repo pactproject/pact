@@ -49,7 +49,7 @@ def wait_for(description, action):
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
-def cr(case, legacy):
+def cr(case):
     name, key, server, database, schema, permissions, creator, defaults = case
     backend = "dad-odn1" if server == "odn" else "dad-product"
     subject = name.replace("-", "_")
@@ -61,14 +61,7 @@ def cr(case, legacy):
         rule["ownership"] = ["database", "schema"]
     resources = [{backend: target, "access": [rule]}]
     if defaults:
-        if legacy:
-            rule["defaultPrivileges"] = {"creator": creator, "permissions": defaults}
-        else:
-            resources.extend(
-                {backend: {**target, level: "*", "owner": creator},
-                 "access": [{"users": [subject], "permissions": {level: grants}}]}
-                for level, grants in defaults.items()
-            )
+        rule["defaultPrivileges"] = {"creator": creator, "permissions": defaults}
     return {
         "apiVersion": f"{GROUP}/v1", "kind": "DataAccess",
         "metadata": {"name": f"access-{name}", "namespace": f"ns-{name}"},
@@ -202,7 +195,7 @@ def main():
                             "privilege": privilege, "publicGrant": present == "t"})
         return results
 
-    def assert_recreated_access(baseline):
+    def assert_upgraded_access(baseline):
         final = state()
         evidence("vnext-catalog", final)
         for target, lines in final.items():
@@ -218,6 +211,24 @@ def main():
             assert any(line.startswith(f"database|{db}|{role}|") for line in final[f"product/{db}"])
             assert any(line.startswith(f"schema|public|{role}|") for line in final[f"product/{db}"])
         return final
+
+    def reconciled():
+        rows = psql("product", "checkpoints",
+                    "SELECT backend_id, unit_id FROM pact_store.unit_state WHERE instance_id='upgrade'")
+        expected = {f"{backend}|cluster" for backend in ("dad-product", "dad-odn1")}
+        for _, _, server, db, *_ in CASES:
+            backend = "dad-product" if server == "product" else "dad-odn1"
+            expected.add(f"{backend}|database/{db}")
+        if set(rows.splitlines()) != expected:
+            return None
+        current = resources()
+        if len(current) == 6 and all(
+            not item["metadata"].get("finalizers")
+            and not item.get("status", {}).get("errors")
+            and not item.get("status", {}).get("phase")
+            for item in current
+        ):
+            return current
 
     def recreate(before, baseline, v12, files):
         stopped(v12)
@@ -247,7 +258,7 @@ def main():
         wait_for("the six old DataAccess resources to disappear", lambda: not resources())
         evidence("writer-gap-dataaccess", resources())
         for case in CASES:
-            apply(cr(case, legacy=False))
+            apply(cr(case))
         fresh = resources()
         old_uids = {item["metadata"]["uid"] for item in before}
         assert len(fresh) == 6 and all(
@@ -264,21 +275,12 @@ def main():
         assert gap == baseline
         vnext = run_controller("vnext", args.vnext_image, files)
 
-        def all_ready():
-            current = resources()
-            return current if len(current) == 6 and all(
-                item.get("status", {}).get("phase") == "Ready"
-                and item["status"].get("observedGeneration") == item["metadata"]["generation"]
-                and item["status"].get("lastAppliedSpec") == item["spec"]
-                for item in current
-            ) else None
-
-        after = wait_for("six recreated vNext DataAccess snapshots", all_ready)
+        after = wait_for("reconciliation of six recreated DataAccess resources", reconciled)
         for new, item in zip(fresh, after, strict=True):
             assert new["metadata"]["uid"] == item["metadata"]["uid"]
             assert not item["metadata"].get("finalizers")
         evidence("vnext-dataaccess", after)
-        final = assert_recreated_access(baseline)
+        final = assert_upgraded_access(baseline)
         docker("stop", vnext)
         stopped(vnext)
         delete_resources(after)
@@ -334,7 +336,7 @@ def main():
             kubectl("create", "namespace", f"ns-{name}")
             kubectl("-n", f"ns-{name}", "create", "secret", "generic", f"secret-{name}",
                     f"--from-literal={key}=fixture-login-{name}")
-            apply(cr(case, legacy=True))
+            apply(cr(case))
 
         with tempfile.TemporaryDirectory() as temporary:
             files = Path(temporary)
@@ -376,49 +378,29 @@ def main():
                 evidence("v12-public-grants", grants)
                 assert all(probe["publicGrant"] for probe in grants), grants
             docker("stop", v12)
+            stopped(v12)
+            psql("product", "postgres", "CREATE DATABASE checkpoints")
+            schema = Path(__file__).resolve().parents[2] / "pact-store/src/main/resources/io/github/pactproject/store/schema.sql"
+            psql("product", "checkpoints", schema.read_text(encoding="utf-8"))
+            config_file = files / "config.yaml"
+            config = json.loads(config_file.read_text())
+            config["stateStore"] = dict(installationId="upgrade",
+                                        jdbcUrl="jdbc:postgresql://product:5432/checkpoints",
+                                        username="postgres", password=ADMIN)
+            config_file.write_text(json.dumps(config))
             if args.recreate:
                 recreate(before, baseline, v12, files)
                 return
-            for case in CASES:
-                apply(cr(case, legacy=False))
             run_controller("vnext", args.vnext_image, files)
-
-            def vnext_blocked():
-                current = resources()
-                affected = [item for item in current if "access-user-3" != item["metadata"]["name"]]
-                return current if len(current) == 6 and all(
-                    item.get("status", {}).get("phase") == "Error" for item in affected
-                ) else None
-
-            after = wait_for("vNext migration errors", vnext_blocked)
+            after = wait_for("PACT 14 checkpoints and error-free DataAccess resources", reconciled)
             evidence("vnext-dataaccess", after)
-            for v12_item, vnext_item in zip(before, after, strict=True):
-                assert v12_item["metadata"]["uid"] == vnext_item["metadata"]["uid"]
-                old_status, new_status = v12_item["status"], vnext_item["status"]
+            for old, new in zip(before, after, strict=True):
+                assert old["metadata"]["uid"] == new["metadata"]["uid"]
+                assert old["spec"] == new["spec"]
                 for field in ("lastAppliedSpec", "lastAppliedStateFormats", "lastAppliedIdentityVersions"):
-                    assert old_status.get(field) == new_status.get(field), field
-                assert new_status["observedGeneration"] == vnext_item["metadata"]["generation"]
-                if "defaultPrivileges" in json.dumps(old_status["lastAppliedSpec"]):
-                    assert "require an approved ACL migration baseline" in new_status["lastError"]
-                elif vnext_item["metadata"]["name"] == "access-user-3":
-                    assert new_status["phase"] == "Pending"
-                    assert new_status.get("lastError")
-                    assert new_status["observedGeneration"] == vnext_item["metadata"]["generation"]
-                else:
-                    assert new_status["phase"] == "Ready"
-                    assert new_status["observedGeneration"] == old_status["observedGeneration"] == 1
-            vnext_logs = subprocess.run(
-                ["docker", "logs", f"{project}-vnext"], text=True, capture_output=True, check=True
-            )
-            reconciliation = vnext_logs.stdout + vnext_logs.stderr
-            for backend in ("dad-product", "dad-odn1"):
-                assert f"backend={backend} phase=skip result=deferred" in reconciliation
-            assert "phase=apply result=started" not in reconciliation
-            evidence("vnext-access", assert_access())
-            final = state()
-            evidence("vnext-catalog", final)
-            assert baseline == final
-            print("Six persisted V12 snapshots verified. vNext blocked the upgrade and preserved measured PostgreSQL state.")
+                    assert old["status"].get(field) == new["status"].get(field), field
+            assert_upgraded_access(baseline)
+            print("Verified PACT 12 to 14 upgrade with six unchanged DataAccess resources.")
     finally:
         try:
             for container in containers:

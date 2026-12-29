@@ -9,11 +9,9 @@ public record ElasticsearchConfig(
         String password,
         String apiKey,
         String principalMode,
-        ElasticsearchReconciliationMode reconciliationMode,
         java.nio.file.Path caCertificate
 ) {
     public ElasticsearchConfig {
-        java.util.Objects.requireNonNull(reconciliationMode, "Elasticsearch reconciliation mode is required");
         if (endpoint == null || !endpoint.isAbsolute()
                 || !("http".equalsIgnoreCase(endpoint.getScheme())
                 || "https".equalsIgnoreCase(endpoint.getScheme()))
@@ -54,13 +52,17 @@ public record ElasticsearchConfig(
     }
 
     public ElasticsearchConfig(URI endpoint, String username, String password, String apiKey, String principalMode) {
-        this(endpoint, username, password, apiKey, principalMode, ElasticsearchReconciliationMode.AUTHORITATIVE, null);
+        this(endpoint, username, password, apiKey, principalMode, null);
     }
 
     public static ElasticsearchConfig from(Map<String, String> values) {
+        if (values.containsKey("reconciliation-mode")) {
+            throw new IllegalArgumentException("Elasticsearch reconciliation-mode was removed. "
+                    + "Declare every required role before removing this key. Undeclared assignments will be revoked.");
+        }
         var unsupported = new java.util.HashSet<>(values.keySet());
         unsupported.removeAll(java.util.Set.of("endpoint", "username", "password", "api-key", "principal-mode",
-                "reconciliation-mode", "ca-certificate"));
+                "ca-certificate"));
         if (!unsupported.isEmpty()) throw new IllegalArgumentException("Unsupported Elasticsearch config key(s): " + unsupported);
         String endpoint = require(values, "endpoint");
         String mode = values.getOrDefault("principal-mode", "require");
@@ -70,7 +72,6 @@ public record ElasticsearchConfig(
                 values.get("password"),
                 values.get("api-key"),
                 mode,
-                ElasticsearchReconciliationMode.parse(values.getOrDefault("reconciliation-mode", "authoritative")),
                 values.containsKey("ca-certificate")
                         ? java.nio.file.Path.of(require(values, "ca-certificate")) : null
         );
@@ -91,6 +92,6 @@ public record ElasticsearchConfig(
         return "ElasticsearchConfig[endpoint=" + endpoint
                 + ", username=" + username
                 + ", authentication=[REDACTED], principalMode="
-                + principalMode + ", reconciliationMode=" + reconciliationMode + ", caCertificate=" + caCertificate + "]";
+                + principalMode + ", caCertificate=" + caCertificate + "]";
     }
 }

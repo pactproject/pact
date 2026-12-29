@@ -22,6 +22,11 @@ metadata:
     {{- include "pact.labels" . | nindent 4 }}
 data:
   config.yaml: |
+    stateStore:
+      installationId: "${PACT_STORE_INSTALLATION_ID}"
+      jdbcUrl: "${PACT_STORE_JDBC_URL}"
+      username: "${PACT_STORE_USERNAME}"
+      password: "${PACT_STORE_PASSWORD}"
     stateProvider:
       type: kubernetes
       config:

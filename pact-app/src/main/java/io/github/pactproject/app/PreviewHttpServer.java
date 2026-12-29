@@ -42,11 +42,14 @@ final class PreviewHttpServer implements AutoCloseable {
     private final String backendId;
     private final byte[] authorization;
 
-    private PreviewHttpServer(int port, Path config, Path pluginsDirectory, String backendId, String token)
+    private final PreviewCommand preview;
+
+    PreviewHttpServer(int port, Path config, Path pluginsDirectory, String backendId, String token, PreviewCommand preview)
             throws IOException {
         if (token == null || !token.matches("[A-Za-z0-9._~+/-]{32,256}={0,2}")) {
             throw new IllegalArgumentException("Invalid preview bearer token");
         }
+        this.preview = preview;
         this.config = config;
         this.pluginsDirectory = pluginsDirectory;
         this.backendId = backendId;
@@ -80,7 +83,7 @@ final class PreviewHttpServer implements AutoCloseable {
 
     static PreviewHttpServer start(int port, Path config, Path pluginsDirectory, String backendId, String token)
             throws IOException {
-        return new PreviewHttpServer(port, config, pluginsDirectory, backendId, token);
+        return new PreviewHttpServer(port, config, pluginsDirectory, backendId, token, new PreviewCommand());
     }
 
     int port() {
@@ -158,7 +161,7 @@ final class PreviewHttpServer implements AutoCloseable {
                 files.add(file);
                 JSON.writeValue(file.toFile(), manifest);
             }
-            return PreviewCommand.observe(new PreviewCommand.Options(config, pluginsDirectory, backendId,
+            return preview.observe(new PreviewCommand.Options(config, pluginsDirectory, backendId,
                     files, request.deletes()), request.upsertNames());
         } finally {
             for (Path file : files) {

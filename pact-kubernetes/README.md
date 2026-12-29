@@ -6,7 +6,59 @@ their desired permissions, and invokes the PACT reconciler serially. Unlike
 snapshot providers such as the filesystem provider, this provider keeps the
 application running until shutdown.
 
-## Configuration
+## PACT 14 unit provider
+
+With [stateStore](../docs/run-14.ru.md) the application calls
+`KubernetesStateProvider.startUnits` and discovers scope tracking through
+backend factories.
+Use a single writer. When embedding directly in Java, supply the configured PostgreSQL instance IDs in the fourth argument
+to preserve explicit empty target scopes. The caller owns backend and
+store lifetimes. Close the provider before closing either.
+
+```java
+var engine = new UnitEngine(installationId, unitStore, backends, Set.of("warehouse-east"));
+provider.startUnits(engine);
+```
+
+Startup, declaration changes, Secret rotation, retries and the optional timer
+all trigger the same full pass. The serial queue coalesces notifications.
+An informer resync alone does not start a pass. With a positive
+`reconciliation-interval-millis` use all instances in v14. Remove the v13
+`reconciliation-backends` subset before enabling the timer.
+An incomplete LIST or an unroutable declaration cannot authorize cleanup.
+A spec that cannot be compiled or routed blocks the snapshot for all backends.
+The affected CR receives a status error explaining the scope and how to resume.
+The controller logs `phase=unit_source result=blocked scope=all_backends` with
+the namespace/name. Correct the declaration to trigger a new pass. Duplicate identity ownership and
+unavailable Secrets block only the affected backend. Each pass starts from a full LIST and resolves named
+Secrets. Informer events for source changes invalidate the snapshot through
+a local counter. Status updates and resyncs do not invalidate it. Core checks
+the counter at unit boundaries and inside begin, without network requests.
+Once begin returns, that unit finishes against its snapshot. A superseded
+pass stops publishing statuses and queues a fresh reconciliation. Watch lag
+can delay cancellation. Every `secret-check-interval-millis` (default 30000) the provider
+compares resource versions via one named GET per distinct Secret until a
+change or read failure triggers a fresh pass. No Secret watch is needed.
+Only names and versions are retained between passes.
+
+The engine checks scope conflicts across active and previously managed IDs
+before any backend executes. Each configured backend receives its declarations tagged
+with namespace/name, including an empty input after final deletion. The
+engine reads the installation's checkpoints. Failed reconciliation is retried
+at informer resync cadence even if no CR remains. An initially empty store
+cannot identify databases removed before the first successful import.
+
+PACT 14 only publishes `status.errors`, grouped by backend and guarded by UID
+and generation. Each entry has a message, the observed generation and an
+optional backend ID. No errors means the field is absent. It does not certify
+that permissions have been applied. Infrastructure failures trigger retries
+without copying the error to every resource. Unverified backend diagnostics
+retain their original generation until a successful check or removal of the
+reference. Legacy phase, lastError and top-level observedGeneration are cleared.
+The unit path neither restores nor updates lastAppliedSpec. Existing snapshot
+fields are left in place and may be stale. Overlay preview uses the same compiler as the controller.
+
+## Configuration for the current application
 
 Select `kubernetes` as the state provider type. The optional provider
 configuration keys are `group`, `version`, and `plural`; their defaults are
@@ -30,39 +82,11 @@ even when declarations are equal. It reconciles participating backend scopes,
 including previous/recovery scope, without sending empty state to unused backend
 instances. The snapshot/filesystem provider remains one-shot.
 
-Set `reconciliation-backends: "analytics-db,artifact-registry"` to force
-only those configured backend instance IDs when their declarations are
-unchanged. Omit the key to force every participating instance. An explicit
-empty string keeps the periodic source and Secret reads and forces no equal
-state. Unknown IDs fail provider startup, even when the timer is disabled.
-Startup, changed declarations (including removals and Secret rotations), and
-pending recovery continue to reconcile wherever needed. Read-only checks
-needed to detect overlapping physical write scopes still run for unselected
-instances that require current source.
-
-Periodic passes and resource events share one serial worker. The interval is a
-fixed delay after a periodic pass finishes; slow passes do not accumulate timer
-tasks. Each pass isolates invalid declarations and missing Secrets as described
-below. An incomplete DataAccess catalog prevents reconciliation. Failed or
-deferred transitions retain successful snapshots and are retried at the next
-interval.
-Shutdown cancels the timer and drains queued work before closing clients.
-The pass uses the normal core prepare/apply/compensation contract and does not
-persist failed-compensation recovery scopes across process restarts.
-
-PACT runs without a DataAccess finalizer. At startup
-and during reconciliation, the controller removes legacy `<group>/data-access`
-finalizers from observed resources, including resources already being deleted.
-Other controllers' finalizers are preserved. The controller needs `patch`
-permission on DataAccess resources and their status subresource.
-
-Deletion requests reconciliation of the remaining declarations and preserves
-access still requested by another DataAccess. Kubernetes can complete deletion
-before backend cleanup. A missed delete event, an offline controller, or a
-restart after failed cleanup can leave external grants because the deleted
-resource's `status.lastAppliedSpec` is gone. Failed cleanup is logged. When
-revocation must be confirmed, first apply a declaration that revokes the grants
-within the backend's documented scope and wait for successful reconciliation.
+Events and timer ticks use the same reconciliation path. Remove any legacy
+reconciliation-backends setting before deployment. Removing a DataAccess
+triggers reconciliation of the remaining declarations. Checkpoints retain
+cleanup scope independently of the deleted object. Kubernetes deletion does
+not wait for backend cleanup.
 
 `KubernetesConfig` owns resource coordinate parsing and defaults. The
 `controller` package contains informer, queue, status, and finalizer behavior;
@@ -74,20 +98,19 @@ is expected to be namespace-scoped and to expose the `status` subresource.
 
 ## Read-only preview inputs
 
-The provider's `PreviewStateProvider` implementation can build a proposed state
+The provider's `UnitStateProvider.previewUnits` implementation can build a proposed state
 from the complete current cluster catalog plus explicit edits. Each upsert is a
 DataAccess YAML manifest with `metadata.namespace`, `metadata.name`, and an
 object `spec`; it adds a resource or replaces the current resource with that
 namespace/name. Each deletion is an exact `namespace/name` pair. The provider
-compiles the resulting aggregate with the same `DataAccessCompiler` and
+applies edits before compiling specs or resolving Secrets. This allows a
+preview to repair a malformed spec or remove a reference to a missing Secret.
+`currentResources` retains the active resources' original names and versions.
+The provider compiles the resulting aggregate with the same `DataAccessCompiler` and
 identity ownership checks used by normal loading. It does not patch resources,
 statuses, or finalizers and does not start the controller. Referenced Secrets
 may be read to validate identity references, but returned preview states omit
-Secret bytes. Status snapshots are used only for the prior identity password
-version when `lastAppliedUID` matches the current Kubernetes object; older or
-missing provenance leaves that identity version unknown so a backend planner
-can report the preview as incomplete. The controller adds this status marker on
-its next successful reconciliation and preserves unknown status fields.
+Secret bytes. The engine reads checkpoints from PostgreSQL.
 
 Use the configured Artifact Keeper backend ID as the key in
 `DataAccess.spec.resources`. A location with `name` identifies a repository;
@@ -192,137 +215,22 @@ resources:
           column: [SELECT]
 ```
 
-## Controller behavior
-
-- Startup lists all `DataAccess` resources and rebuilds previous applied state
-  from `status.lastAppliedSpec`. It reconciles current active specs before
-  starting the informer. Legacy finalizers are removed before backend writes.
-  Core reconciles participating backends even when current and restored
-  declarations are equal.
-- A malformed declaration, an unavailable password Secret, or a reference error
-  attributed to an individual grant during backend preparation (such as a missing
-  required Artifact Keeper user) marks the declaring `DataAccess` as `Error`.
-  Reconciliation uses that object's last successful declaration when available
-  and applies the other valid declarations as an aggregate. If a backend needs
-  an unavailable Secret or reference from an agreed declaration, the controller
-  defers that backend and keeps its applied scope. Already applied siblings keep
-  their successful `lastAppliedSpec`, but report `Pending` with a blocking reason
-  while that backend is deferred, even when their generation was previously
-  `Ready`. `observedGeneration` records the generation evaluated in that blocked
-  pass. They return to `Ready` after a successful reconciliation. New or changed
-  siblings that depend on that backend also report `Pending`. Independent
-  backends can still reconcile.
-- A failed Kubernetes catalog read, invalid restored status, or an unattributed
-  startup backend failure prevents startup. A batch failure with several possible
-  owners is logged without assigning its details to each object.
-- Startup reconciliation repairs only scopes recoverable from current/restored
-  declarations and backend configuration. Attempted scopes known only to the
-  previous process are lost; interrupted compensation is not resumed.
-- Add and changed-generation update events are processed in FIFO order. Updates
-  that do not change `metadata.generation` normally do not trigger reconciliation.
-  Informer resync also retries pending declarations and checks password Secret
-  versions. A deletion timestamp
-  takes priority over generation checks; status-only updates produced while
-  cleanup is in progress do not enqueue repeated cleanup passes.
-- Each event computes the cluster-wide desired state from the last successful
-  snapshot of every resource. An event only replaces its own
-  `namespace/name` snapshot after the core reports successful reconciliation.
-- Status is written through the status subresource. Failed validation or
-  backend reconciliation sets `phase: Error` and `observedGeneration` while
-  preserving the last successful `lastAppliedSpec`. After a successful periodic
-  pass, a `Ready` status that already matches the listed resource's UID and
-  applied snapshot needs no per-resource status request.
-- When a resource is deleted, the controller attempts to reconcile the remaining
-  aggregate. A repeated delete callback is a no-op when the applied snapshot
-  has already been removed.
-- Shutdown stops accepting events, lets queued reconciliation work finish,
-  stops the informer, and closes the Kubernetes client.
-
-Required cluster-wide RBAC:
-
-```yaml
-rules:
-  - apiGroups: ["com.example.ru"]
-    resources: ["dataaccesses"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["com.example.ru"]
-    resources: ["dataaccesses/status"]
-    verbs: ["patch"]
-```
-
-Replace the API group above when configuring a different group. The controller
-does not create or modify the CRD. Secret reads are only needed when identities
-use `passwordSecretRef`. The controller reads each referenced Secret with a
-named `get`; it does not need `list` or `watch` permission on Secrets. Grant
-access with a Role and RoleBinding alongside the SealedSecret, restricted by
-`resourceNames` to that Secret. The binding subject is the controller's
-ServiceAccount, even when it lives in a different namespace:
-
-```yaml
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: pact-read-app-credentials
-  namespace: payments
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: ["app-credentials"]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: pact-read-app-credentials
-  namespace: payments
-subjects:
-  - kind: ServiceAccount
-    name: pact
-    namespace: pact-system
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: pact-read-app-credentials
-```
-
-The `Role` and `RoleBinding` can be managed by ArgoCD in the same GitOps
-application as the SealedSecret. The Role restricts access to the Secret
-object, not to an individual data key; use one Secret per credential when
-separate key-level access boundaries are required. Do not add cluster-wide
-`get secrets` permission to the controller role.
-
-## Current scope
-
-Registry resources for Artifact Keeper are wired end to end. Ozone and Trino
-resources require a configured Ranger backend with a matching backend id.
-The in-repository Helm chart is in [`charts/pact`](../charts/pact); it can
-install a generic `DataAccess` CRD and the controller's RBAC. Service-specific
-CRD schema validation and external backend deployments remain operator
-responsibilities.
-
 ## Artifact Keeper end-to-end verification
 
-The opt-in `KubernetesArtifactKeeperLiveIntegrationTest` uses a real isolated
-Kubernetes API and Artifact Keeper 1.11.1. It covers named subjects/objects,
-mixed users and service accounts, arbitrary backend IDs, flat CIDRs, status
-persistence, updates and deletion cleanup. A second scenario starts two
-separate controller JVMs and verifies restart restores and reconciles applied
-state without rewriting already matching permissions. This is a graceful
-restart test, not a hard-kill test during reconciliation. Run it using the `kubernetes` Compose profile described
-in [INTEGRATION_TESTS.md](../INTEGRATION_TESTS.md).
+The live suite exercises mixed principals, CIDR restrictions, repository
+replacement, project selectors, overlapping declarations and final removal.
+A second JVM verifies that startup reconciles the current source without
+rewriting matching permissions. See [integration tests](../INTEGRATION_TESTS.md).
 
-A Kubernetes/Artifact Keeper scenario starts from a deleting resource held by
-a legacy PACT finalizer and injects a cleanup failure. It checks that the API
-completes deletion while the backend grants remain.
+## Controller health
 
-Repository recreation tests delete an AK repository, recreate its key with a
-new ID, delete the DataAccess and create the same Kubernetes name with a new
-UID. They verify that grants use the replacement repository and that old
-physical permissions are removed. A separate startup case seeds a legacy
-finalizer to keep the deleting object's last applied snapshot available.
+Set `stateProvider.config.health-port` to a TCP port to enable HTTP probes
+on all interfaces. The default outside Helm is 0 (disabled). Only the running
+controller binds this port. Preview does not start a listener for probes.
 
-Replacing one of two declarations with identical accesses leaves their
-aggregate unchanged and does not force backend reconciliation. A separate live
-test verifies this limit and repairs the recreated repository on controller
-startup. When periodic reconciliation is enabled, a separate live case repairs
-the same unchanged overlapping declarations without restart.
+GET /startup and /live return 200 after initial informer sync while the
+informer runs and the event executor is open. GET /ready also requires the
+initial pass to return and the informer to be watching. A long first pass
+can delay readiness without failing liveness. Responses have no body.
+These checks do not detect a hung individual backend call or confirm policy
+convergence. Use the controller logs and DataAccess errors for those checks.

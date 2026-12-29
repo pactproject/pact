@@ -14,8 +14,11 @@ public record KubernetesConfig(
         long informerStartTimeoutSeconds,
         List<Long> statusRetryDelaysMillis,
         long reconciliationIntervalMillis,
-        Optional<Set<String>> reconciliationBackends)
+        Optional<Set<String>> reconciliationBackends,
+        long secretCheckIntervalMillis,
+        int healthPort)
 {
+    private static final long DEFAULT_SECRET_CHECK_MILLIS = 30_000L;
     public static final String RECONCILIATION_BACKENDS = "reconciliation-backends";
     private static final long DEFAULT_INFORMER_RESYNC_MILLIS = 5_000L;
     private static final long DEFAULT_INFORMER_START_TIMEOUT_SECONDS = 30L;
@@ -27,6 +30,8 @@ public record KubernetesConfig(
                     "version",
                     "plural",
                     "informer-resync-millis",
+                    "health-port",
+                    "secret-check-interval-millis",
                     "informer-start-timeout-seconds",
                     "status-retry-delays-millis",
                     "reconciliation-interval-millis",
@@ -38,6 +43,10 @@ public record KubernetesConfig(
         requireValue(group, "group");
         requireValue(version, "version");
         requireValue(plural, "plural");
+        if (healthPort < 0 || healthPort > 65535) {
+            throw new IllegalArgumentException("Kubernetes health-port must be between 0 and 65535");
+        }
+        requirePositive(secretCheckIntervalMillis, "secret-check-interval-millis");
         requirePositive(informerResyncMillis, "informer-resync-millis");
         if (reconciliationIntervalMillis < 0) {
             throw new IllegalArgumentException("Kubernetes config 'reconciliation-interval-millis' must be zero or positive");
@@ -54,6 +63,13 @@ public record KubernetesConfig(
                             + "must contain only positive integers"
             );
         }
+    }
+
+    public KubernetesConfig(String group, String version, String plural, long informerResyncMillis,
+                            long informerStartTimeoutSeconds, List<Long> statusRetryDelaysMillis,
+                            long reconciliationIntervalMillis, Optional<Set<String>> reconciliationBackends) {
+        this(group, version, plural, informerResyncMillis, informerStartTimeoutSeconds, statusRetryDelaysMillis,
+                reconciliationIntervalMillis, reconciliationBackends, DEFAULT_SECRET_CHECK_MILLIS, 0);
     }
 
     public KubernetesConfig(
@@ -145,7 +161,9 @@ public record KubernetesConfig(
                         DEFAULT_STATUS_RETRY_DELAYS_MILLIS
                 ),
                 configuredLong(config, "reconciliation-interval-millis", 0L),
-                Optional.ofNullable(config.get(RECONCILIATION_BACKENDS)).map(KubernetesConfig::parseBackendIds)
+                Optional.ofNullable(config.get(RECONCILIATION_BACKENDS)).map(KubernetesConfig::parseBackendIds),
+                configuredLong(config, "secret-check-interval-millis", DEFAULT_SECRET_CHECK_MILLIS),
+                Integer.parseInt(config.getOrDefault("health-port", "0"))
         );
     }
 

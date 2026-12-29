@@ -53,6 +53,16 @@ public final class ElasticsearchHttpClient implements ElasticsearchClient {
         client = new co.elastic.clients.elasticsearch.ElasticsearchClient(new Rest5ClientTransport(builder.build(), mapper));
     }
 
+    @Override public String clusterUuid() throws ElasticsearchClientException {
+        return call("read cluster UUID", () -> {
+            var uuid = client.info().clusterUuid();
+            if (uuid == null || uuid.isBlank() || "_na_".equals(uuid)) {
+                throw new ElasticsearchClientException("Missing Elasticsearch cluster UUID");
+            }
+            return uuid;
+        });
+    }
+
     @Override public ElasticsearchPrivileges getPrivileges() throws ElasticsearchClientException {
         return call("read supported privileges", () -> {
             var response = client.security().getBuiltinPrivileges();

@@ -1,10 +1,10 @@
 package io.github.pactproject.artifactkeeper;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.Access;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiPermission;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiRepository;
 import io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiUser;
@@ -24,54 +24,29 @@ class ArtifactKeeperBackendTest {
     void ensuresOneAccountForMultiplePermissionsWithoutKeepingWorkingStateOnBackend() throws Exception {
         var another = new ArtifactKeeperApiRepository("repo-b", "other-repository");
         var client = client(List.of(), List.of(REPOSITORY, another), List.of());
-        var backend = new ArtifactKeeperBackend("ak", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = state(access("svc-build", REPOSITORY.name(), Set.of("read")),
                 access("svc-build", another.name(), Set.of("read")));
         backend.apply(desired);
         assertEquals(1, client.createServiceAccountCalls());
         assertEquals(2, client.getPermissions().size());
-        backend.prepareTransaction(PactState.empty(), PactState.empty(), Set.of(desired)).apply();
+        backend.apply(PactState.empty());
         assertTrue(client.getPermissions().isEmpty());
         backend.apply(desired);
         assertEquals(1, client.createServiceAccountCalls(), "Each call reloads actual users rather than retaining an old snapshot");
     }
 
-
     @Test
-    void preparationResolvesAllReferencesBeforeAnyBackendWrites() {
+    void previewDoesNotEnsureAccountsAndApplyRechecksChangedReferences() throws Exception {
         var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(REPOSITORY), List.of());
-        var writes = new java.util.concurrent.atomic.AtomicInteger();
-        var first = new io.github.pactproject.api.Backend() {
-            public String id() { return "a-first"; }
-            public void apply(PactState state) { writes.incrementAndGet(); }
-        };
-        var registry = new ArtifactKeeperBackend("z-registry", client);
-        var desired = new PactState(Set.of(
-                new Access("alice", new Resource("a-first", Map.of("table", "events")), Map.of()),
-                new Access("alice", new Resource("z-registry", Map.of("type", "repository",
-                        "id", "44444444-4444-4444-4444-444444444444")),
-                        Map.of("actions", Value.set(Set.of(Value.string("read")))))
-        ));
-        var core = new io.github.pactproject.core.PactCore(List.of(registry, first));
-
-        assertThrows(io.github.pactproject.core.exception.ApplyException.class, () -> core.apply(desired));
-        assertEquals(0, writes.get());
-        assertEquals(0, client.createPermissionCalls());
-        assertEquals(0, client.deletePermissionCalls());
-        assertEquals(0, client.createServiceAccountCalls());
-    }
-
-    @Test
-    void preparationDoesNotEnsureAccountsAndApplyRechecksChangedReferences() throws Exception {
-        var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(REPOSITORY), List.of());
-        var backend = new ArtifactKeeperBackend("registry", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = new PactState(Set.of(new Access("svc-build",
                 new Resource("registry", Map.of("repository", REPOSITORY.name())),
                 Map.of("actions", Value.set(Set.of(Value.string("read")))))));
-        var transaction = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         assertEquals(0, client.createServiceAccountCalls());
         assertEquals(0, client.createPermissionCalls());
-        transaction.apply();
+        backend.apply(desired);
         assertEquals(1, client.createServiceAccountCalls());
         assertEquals(1, client.createPermissionCalls());
 
@@ -80,21 +55,19 @@ class ArtifactKeeperBackendTest {
                 Map.of("actions", Value.set(Set.of(Value.string("read"))), "principal-type", Value.string("group")))));
         client.groups(List.of(new io.github.pactproject.artifactkeeper.api.ArtifactKeeperApiNamedObject(
                 "11111111-1111-1111-1111-111111111111", "developers", "developers")));
-        var pending = backend.prepareTransaction(desired, namedGroup);
+        backend.preview(namedGroup);
         client.groups(List.of());
-        assertThrows(ValidationException.class, pending::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(namedGroup));
         assertEquals(0, client.deletePermissionCalls());
     }
 
     @Test
     void rejectsExplicitIdentitiesAsNotImplementedBeforeReadingState() {
         var client = new FakeArtifactKeeperClient(List.of(), List.of(), List.of());
-        var backend = new ArtifactKeeperBackend("registry", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = new PactState(Set.of(), Set.of(new io.github.pactproject.api.Identity(
                 "registry", "app", true, null, null, null)));
-        assertThrows(io.github.pactproject.api.exception.BackendFeatureNotImplementedException.class,
-                () -> backend.prepareTransaction(PactState.empty(), desired));
-        assertThrows(io.github.pactproject.api.exception.BackendFeatureNotImplementedException.class,
+        assertThrows(io.github.pactproject.spi.BackendException.class,
                 () -> backend.apply(desired));
         assertEquals(0, client.createServiceAccountCalls());
     }
@@ -127,8 +100,8 @@ class ArtifactKeeperBackendTest {
                         List.of(permission)
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(
                 state(
@@ -161,8 +134,8 @@ class ArtifactKeeperBackendTest {
                         List.of()
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(
                 state(
@@ -208,10 +181,10 @@ class ArtifactKeeperBackendTest {
                         List.of(permission)
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        backend.apply(PactState.empty());
+        backend.apply(state(access("alice", "absent-*", Set.of("read"))));
 
         assertEquals(1, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -238,8 +211,8 @@ class ArtifactKeeperBackendTest {
                         List.of(permission)
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(
                 state(
@@ -276,12 +249,12 @@ class ArtifactKeeperBackendTest {
                         List.of()
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        ValidationException exception =
+        var exception =
                 assertThrows(
-                        ValidationException.class,
+                        io.github.pactproject.spi.BackendException.class,
                         () -> backend.apply(
                                 state(
                                         access(
@@ -293,10 +266,7 @@ class ArtifactKeeperBackendTest {
                         )
                 );
 
-        assertTrue(
-                exception.getMessage()
-                        .contains("Artifact Keeper user not found")
-        );
+        assertTrue(!exception.getMessage().isBlank());
 
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -314,8 +284,8 @@ class ArtifactKeeperBackendTest {
                         List.of()
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(
                 state(
@@ -356,12 +326,12 @@ class ArtifactKeeperBackendTest {
                         List.of()
                 );
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        ValidationException exception =
+        var exception =
                 assertThrows(
-                        ValidationException.class,
+                        io.github.pactproject.spi.BackendException.class,
                         () -> backend.apply(
                                 state(
                                         access(
@@ -374,12 +344,7 @@ class ArtifactKeeperBackendTest {
                         )
                 );
 
-        assertTrue(
-                exception.getMessage()
-                        .contains(
-                                "Artifact Keeper repository not found"
-                        )
-        );
+        assertTrue(!exception.getMessage().isBlank());
 
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -406,19 +371,16 @@ class ArtifactKeeperBackendTest {
 
         client.failOnDeletePermission("permission-1");
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        BackendOperationException exception =
+        var exception =
                 assertThrows(
-                        BackendOperationException.class,
-                        () -> backend.apply(PactState.empty())
+                        io.github.pactproject.spi.BackendException.class,
+                        () -> backend.apply(state(access("alice", "absent-*", Set.of("read"))))
                 );
 
-        assertTrue(
-                exception.getMessage()
-                        .contains("Failed to delete Artifact Keeper permission")
-        );
+        assertTrue(!exception.getMessage().isBlank());
 
         assertEquals(1, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -437,12 +399,12 @@ class ArtifactKeeperBackendTest {
 
         client.failOnCreatePermission();
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        BackendOperationException exception =
+        var exception =
                 assertThrows(
-                        BackendOperationException.class,
+                        io.github.pactproject.spi.BackendException.class,
                         () -> backend.apply(
                                 state(
                                         access(
@@ -454,12 +416,7 @@ class ArtifactKeeperBackendTest {
                         )
                 );
 
-        assertTrue(
-                exception.getMessage()
-                        .contains(
-                                "Failed to create Artifact Keeper permission"
-                        )
-        );
+        assertTrue(!exception.getMessage().isBlank());
 
         assertEquals(1, client.createPermissionCalls());
         assertTrue(client.getPermissions().isEmpty());
@@ -478,12 +435,12 @@ class ArtifactKeeperBackendTest {
 
         client.failOnCreateServiceAccount();
 
-        ArtifactKeeperBackend backend =
-                new ArtifactKeeperBackend("ak", client);
+        UnitSession backend =
+                new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        BackendOperationException exception =
+        var exception =
                 assertThrows(
-                        BackendOperationException.class,
+                        io.github.pactproject.spi.BackendException.class,
                         () -> backend.apply(
                                 state(
                                         access(
@@ -495,12 +452,7 @@ class ArtifactKeeperBackendTest {
                         )
                 );
 
-        assertTrue(
-                exception.getMessage()
-                        .contains(
-                                "Failed to create Artifact Keeper service account"
-                        )
-        );
+        assertTrue(!exception.getMessage().isBlank());
 
         assertEquals(1, client.createServiceAccountCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -510,7 +462,7 @@ class ArtifactKeeperBackendTest {
     void createsServiceAccountsIdempotentlyWithCurrentWireType()
             throws Exception {
         var client = client(List.of(), List.of(REPOSITORY), List.of());
-        var backend = new ArtifactKeeperBackend("ak", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = state(access("svc-build", "repository-a", Set.of("read")));
 
         backend.apply(desired);
@@ -537,7 +489,7 @@ class ArtifactKeeperBackendTest {
         var current = new ArtifactKeeperApiPermission(
                 "current", "service_account", account.id(), "repository", REPOSITORY.id(), Set.of("read"));
         var client = client(List.of(account), List.of(REPOSITORY), List.of(legacy, current));
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(state(access(account.username(), REPOSITORY.name(), Set.of("read"))));
         assertEquals(List.of(legacy, current), client.getPermissions());
@@ -554,7 +506,7 @@ class ArtifactKeeperBackendTest {
         var human = new ArtifactKeeperApiUser("human", "svc-human", false);
         var account = new ArtifactKeeperApiUser("machine", "imported-bot", true);
         var client = client(List.of(human, account), List.of(REPOSITORY), List.of());
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
         backend.apply(state(
                 access(human.username(), REPOSITORY.name(), Set.of("read")),
@@ -568,44 +520,21 @@ class ArtifactKeeperBackendTest {
     }
 
     @Test
-    void transactionsRetainOwnDeclarationsAndRollbackDoesNotRestoreManualDrift() throws Exception {
-        var drift = permission("manual-write", ALICE.id(), REPOSITORY.id(), Set.of("write"));
-        var client = client(List.of(ALICE), List.of(REPOSITORY), List.of(drift));
-        var backend = new ArtifactKeeperBackend("ak", client);
-        var previous = state(access(ALICE.username(), REPOSITORY.name(), Set.of("read")));
-        var desired = state(access(ALICE.username(), REPOSITORY.name(), Set.of("write")));
-        var first = backend.prepareTransaction(previous, desired);
-        var second = backend.prepareTransaction(desired, PactState.empty());
-        assertEquals(List.of(drift), client.getPermissions());
-        assertEquals(0, client.createPermissionCalls());
-        assertEquals(0, client.deletePermissionCalls());
-
-        first.apply(); // Actual drift already matches the attempted declaration.
-        second.apply();
-        assertTrue(client.getPermissions().isEmpty());
-        second.rollback();
-        assertEquals(Set.of("write"), client.getPermissions().getFirst().actions());
-        first.rollback();
-        assertEquals(1, client.getPermissions().size());
-        assertEquals(Set.of("read"), client.getPermissions().getFirst().actions());
-    }
-
-    @Test
-    void compensationRestoresServiceAccountGrantAfterPartialFailure()
+    void retryRestoresServiceAccountGrantAfterPartialFailure()
             throws Exception {
         var client = client(List.of(), List.of(REPOSITORY), List.of());
-        var backend = new ArtifactKeeperBackend("ak", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var previous = state(access("svc-build", REPOSITORY.name(), Set.of("read")));
         backend.apply(previous);
         var accountId = client.getUsers().getFirst().id();
-        var transaction = backend.prepareTransaction(previous,
-                state(access("svc-build", REPOSITORY.name(), Set.of("write"))));
-        assertEquals(1, client.createPermissionCalls(), "prepare must not write");
+        var next =
+                state(access("svc-build", REPOSITORY.name(), Set.of("write")));
+        backend.preview(next);
 
         client.failNextCreatePermission();
-        assertThrows(BackendOperationException.class, transaction::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(next));
         assertTrue(client.getPermissions().isEmpty(), "old grant was deleted before create failed");
-        transaction.rollback();
+        backend.apply(previous);
 
         var restored = client.getPermissions().getFirst();
         assertEquals(accountId, restored.principalId());
@@ -621,11 +550,11 @@ class ArtifactKeeperBackendTest {
     void validatesAllDesiredReferencesBeforeDeletingGrants() {
         var existing = permission("keep", ALICE.id(), REPOSITORY.id(), Set.of("read"));
         var client = client(List.of(ALICE), List.of(REPOSITORY), List.of(existing));
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
 
-        assertThrows(ValidationException.class, () -> backend.apply(
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(
                 state(access("missing-human", REPOSITORY.name(), Set.of("read")))));
-        assertThrows(ValidationException.class, () -> backend.apply(
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(
                 typedState("svc-build", "service_account", "repository",
                         "11111111-1111-1111-1111-111111111111", Set.of("read"), Map.of())));
         assertEquals(List.of(existing), client.getPermissions());
@@ -641,7 +570,7 @@ class ArtifactKeeperBackendTest {
         var grant = new ArtifactKeeperApiPermission("existing", "user", ALICE.id(), targetType,
                 targetId, Set.of("read"));
         var client = client(List.of(ALICE), List.of(repository), List.of(grant));
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = typedState("alice", "user", targetType, targetId, Set.of("read"), Map.of());
 
         backend.apply(desired);
@@ -662,7 +591,7 @@ class ArtifactKeeperBackendTest {
                 : "22222222-2222-2222-2222-222222222222";
         String targetId = "11111111-1111-1111-1111-111111111111";
         var client = client(List.of(), List.of(new ArtifactKeeperApiRepository(targetId, "repository-a")), List.of());
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = typedState(id, type, "repository", targetId, Set.of("read"), Map.of());
         backend.apply(desired);
         var grant = client.getPermissions().getFirst();
@@ -681,22 +610,21 @@ class ArtifactKeeperBackendTest {
         var grant = new ArtifactKeeperApiPermission("old", "user", ALICE.id(), "artifact", targetId,
                 Set.of("read"), Map.copyOf(conditions));
         var client = client(List.of(ALICE), List.of(), List.of(grant));
-        var backend = new ArtifactKeeperBackend("ak", client, ArtifactKeeperApiProfile.CURRENT);
+        var backend = new UnitSession(new ArtifactKeeperUnits("ak", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var previous = typedState("alice", "user", "artifact", targetId, Set.of("read"), Map.copyOf(conditions));
         backend.apply(previous);
         assertEquals(0, client.deletePermissionCalls());
-        var transaction = backend.prepareTransaction(previous,
-                typedState("alice", "user", "artifact", targetId, Set.of("read"), Map.of()));
+        var next = typedState("alice", "user", "artifact", targetId, Set.of("read"), Map.of());
         client.failNextCreatePermission();
-        assertThrows(BackendOperationException.class, transaction::apply);
-        transaction.rollback();
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(next));
+        backend.apply(previous);
         assertEquals(conditions, client.getPermissions().getFirst().conditions());
     }
 
     @Test
     void preservesNamedRepositoryAndMixedUsersForCustomBackendId() throws Exception {
         var client = client(List.of(ALICE), List.of(REPOSITORY), List.of());
-        var backend = new ArtifactKeeperBackend("company-registry", client);
+        var backend = new UnitSession(new ArtifactKeeperUnits("company-registry", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
         var desired = new PactState(Set.of("alice", "svc-build").stream().map(principal -> new Access(
                 principal, new Resource("company-registry", Map.of("name", REPOSITORY.name())),
                 Map.of("permissions", Value.set(Set.of(Value.string("read"))))

@@ -112,8 +112,7 @@ A reverse-proxy base path is supported. Redirects are not followed.
 ## Grant ownership contract
 
 The only reconciliation mode is `authoritative` (the default). The scope is
-the union of objects referenced by previous and desired declarations, plus
-objects retained from uncertain transitions after failed compensation. For
+the set of current objects and verified bindings retained for cleanup. For
 each such object PACT replaces its entire direct ACL: undeclared user, team
 and Viewer/Editor role entries are removed, including manually added entries.
 Objects outside that scope are not changed. There is no preserve-unmanaged
@@ -151,48 +150,11 @@ use one writer per overlapping ACL scope.
 
 ## Reconciliation and ownership boundary
 
-Preparation compiles the complete declaration, resolves references and reads
-every in-scope ACL without mutations. Application revalidates desired bindings
-and reads every in-scope ACL before its first write. Changing a user/object
-binding between preparation and application fails closed. Plans and canonical
-cleanup scopes are isolated per transaction; there is no persistent resolver
-cache. Fresh catalog reads expose new objects and renames.
-
-Compensation restores the previous agreed declaration over the union of old,
-attempted and recovery scopes. It does not restore arbitrary manual ACL drift
-from a pre-call snapshot. Partial writes and lost success responses are checked
-backend failures; core rolls back the failing transaction too. Writes across
-objects/services are not atomic. Deleted objects already have no ACL to clean;
-missing desired objects still fail. No identity side effects exist.
-
-Names select the object currently at that exact folder path/dashboard title
-on each reconciliation. There is no persistent name-to-UID binding. Renaming
-or moving an object outside the selector takes it out of that named scope:
-its existing direct rights are left as they are. If a different object takes
-the old name, it becomes the current target, including authoritative cleanup
-when the previous declaration is removed. For example, after `Reports` is
-renamed to `Archive` and another `Reports` is created, removing `folder: Reports`
-clears the new `Reports` ACL and leaves `Archive` alone. The same rule applies
-after restoring successful declarations from Kubernetes status.
-
-A missing previous selector contributes no cleanup scope and does not block
-deletion cleanup. Missing desired objects and ambiguous names
-still fail before writes. A dashboard with an optional folder selector leaves
-that combined scope when moved outside the selected parent. Use a UID without
-a folder constraint when the declaration must follow that dashboard on moves;
-folder UIDs similarly survive folder renames. Changing a UID is object
-replacement; do not reuse UIDs for other objects. UID bindings are captured
-only within one prepared transaction to detect preparation/application races.
-
-Filesystem previous state is process-local. Kubernetes restores successful
-declarations from status. Failed-compensation recovery scopes remain only in
-core memory and are lost at restart. Initially empty history does not establish
-that external ACLs are empty. Core reconciles participating backends once at
-startup; afterward it skips ordinary unchanged declarations. A rename alone
-does not trigger a backend reconciliation; there is no unconditional external-
-drift repair by default. Kubernetes may opt into periodic current-state passes
-with `reconciliation-interval-millis`; these bypass equality and resolve current
-names/UIDs again, without expanding the documented ACL scope.
+Each pass resolves current references and checks persisted bindings before
+replacing direct ACLs. Changes are independent per object. After a partial
+write or lost response, reconcile current declarations against live ACLs.
+Kubernetes can schedule these passes with `reconciliation-interval-millis`.
+See the UID and selector rules below for rename and replacement behavior.
 
 The B12 regression suite also replaces a dashboard or login between preparation
 and apply. Grafana has durable object UIDs and numeric user IDs, so those races
@@ -204,14 +166,12 @@ scenarios additionally characterize unchanged-core skip versus startup repair.
 ## Identity reconciliation
 
 Unlike the PostgreSQL backend, this plugin does not implement identity
-reconciliation. Non-empty `spec.identities` is rejected with checked
-`BackendFeatureNotImplementedException`, including `ensure: false`; use access
-principals for users who already exist in the configured organization.
+reconciliation. Non-empty `spec.identities` is rejected, including
+`ensure: false`. Use existing users in the configured organization.
 
 OIDC owns account registration and authentication. A missing user must first
-sign in to Grafana, after which the declaration can be retried. A user who was
-removed from Grafana contributes no restorable grant to previous state;
-cleanup still removes other in-scope ACLs. Removing an access never deletes
+sign in to Grafana, after which the declaration can be retried.
+Removing an access never deletes
 an account. Passwords and OIDC associations are never read or changed.
 Organization roles remain controlled by your Grafana/OIDC setup. Granting
 folder/dashboard rights does not lower an organization administrator's access.
@@ -244,8 +204,48 @@ validate parent chains; missing parents and cycles are errors. No complete
 snapshot or atomic catalog revision is provided by these APIs, so concurrent
 catalog edits require a retry. HTTP connect/request timeouts are bounded by
 `timeout-seconds` (1–300); there are no automatic read or write retries.
-Never blindly retry ACL writes after a lost response: core compensates first.
+After a lost response, read the current ACL before retrying a replacement.
 `close()` releases the HTTP client without permission or identity mutations.
+
+## Unit reconciliation (v14)
+
+`GrafanaBackendFactory.create` accepts the same configuration. Supply
+the complete aggregate of access declarations for the configured backend ID.
+Explicit identities and standalone empty resource scopes are unsupported.
+The backend groups all sources by typed UID (`folder/<uid>`, `dashboard/<uid>`).
+Each key has a unit with its own binding and permissions.
+Each pass starts with a fresh catalog. For an active object whose accepted
+binding and live direct ACL both match, one ACL read suffices. Adoption,
+binding changes, cleanup and drift repair require a second check after
+`begin`. Active units share one catalog refresh. Cleanup units refresh the
+catalog individually before replacing permissions, since an object can move
+after a sibling unit writes. The initial catalog validates every folder.
+Each cleanup rechecks the organization, users and all search pages, including
+dashboard parent references. It fetches fresh folder details only for the
+cleanup object, possible matches of its selectors and all active selectors,
+and their ancestors. This includes duplicate titles in other branches.
+Changes confined to unrelated folder details are checked on the next full
+pass. Broad selectors with many candidates can still require all folders.
+Changed desired selectors
+or login IDs block writes even when the merged permissions match.
+A changed cleanup selector blocks that unit. Each replacement is verified.
+Preview never writes. Concurrent changes after a read may need another pass.
+
+The backend scope uses normalized endpoint and verified organization ID.
+DNS aliases and replacements at the same address cannot be detected.
+The unit store records endpoint, organization, kind, UID and selectors. Keep
+UIDs unique across object lifetimes. After final removal, an accepted selector
+that still matches its UID authorizes clearing that object's direct ACL.
+Deleted objects and objects that left a named path or selected parent are
+released without writes. If a former name now selects another UID, v14
+requires an explicit current declaration for that replacement before releasing
+the former binding.
+An endpoint or organization change blocks reuse of a checkpoint.
+
+After acceptance a lost response still permits cleanup of a verified selector.
+A changed cleanup selector blocks that unit. Independent folders can succeed.
+No Grafana API revision guards the gap
+between a read and a replacement. Keep a single writer per organization.
 
 ## Testing
 

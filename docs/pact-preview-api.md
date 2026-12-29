@@ -11,9 +11,9 @@ java --enable-preview -cp '/opt/pact/lib/*' io.github.pactproject.app.Main \
 ```
 
 In the PACT container, pass arguments starting with `pact-preview-serve` to the
-existing entrypoint. Kubernetes and PostgreSQL are the supported preview
-combination. The process uses the configured Kubernetes source and PostgreSQL
-backend credentials. No controller, reconciler or policy apply operation starts
+existing entrypoint. Select a backend by configured ID. Kubernetes supports
+proposed edits. Filesystem preview accepts an empty request for its configured
+snapshot. The process uses the configured provider and backend credentials. No controller, reconciler or policy apply operation starts
 in this mode. Read operations use the same live source and planner as the CLI.
 
 ## Agent access
@@ -32,8 +32,8 @@ serially and loads configuration and plugins at each observation.
 Use a preview-specific Kubernetes service account with the reads this workflow
 requires, including DataAccess list permission in the configured source scope
 and named Secret reads where policies use password references. Existing Secret
-lookup and cross-namespace opt-in rules apply to both current and proposed
-declarations. The report excludes Secret contents but can expose reference
+lookup and cross-namespace opt-in rules apply to all declarations remaining
+after edits. The report excludes Secret contents but can expose reference
 metadata. Protect the preview process and its files with the same care as
 the controller because PostgreSQL preview uses the backend's configured database
 credential. [Kubernetes state provider](../pact-kubernetes/README.md)
@@ -73,9 +73,13 @@ files for the existing plugin interface and removes them after the observation.
 
 ## Response
 
-HTTP 200 returns the CLI report. For HTTP requests, `source.upserts` lists
-DataAccess keys. `actual` and `desired` use the backend's report structure.
-The sample shows a complete observation of an already-converged, empty policy.
+HTTP 200 means PACT could observe the selected backend. Each entry under
+`units` contains the plugin's display text in `preview`. An empty string means
+the unit has nothing to report. Warnings and uncertainty are part of the text.
+Render it as plain text. Its format can change between plugin versions.
+
+`source.currentResources` describes active resources before edits.
+`source.upserts` lists the proposed DataAccess keys.
 
 ```json
 {
@@ -83,19 +87,17 @@ The sample shows a complete observation of an already-converged, empty policy.
   "source": {"provider": "kubernetes", "currentResources": [], "upserts": [], "deletes": []},
   "observationStartedAt": "2026-12-10T09:00:00Z",
   "observedAt": "2026-12-10T09:00:01Z",
-  "actual": {"currentDatabases": [], "databases": {}, "roleLoginAttributes": {}},
-  "desired": {"proposedDatabases": [], "enteredDatabases": [], "releasedDatabases": [], "databases": {}, "identities": []},
-  "sql": [],
-  "complete": true,
-  "incompleteReasons": []
+  "units": {
+    "database/sales": {"preview": "REVOKE CONNECT ON DATABASE sales FROM bob CASCADE;"}
+  }
 }
 ```
 
-`sql` is an ordered array of objects with `database` and `statement`.
-Check `complete` before using it. An incomplete report has HTTP 200,
-`complete: false`, reasons describing the missing effects, and an empty
-`sql` array. The observation can become stale as either source changes.
-[PostgreSQL preview limitations](../pact-postgresql/README.md#testing)
+The example shows cleanup of a previously tracked database. The PACT 14
+response drops top-level `sql`, `complete` and `incompleteReasons` and replaces
+per-unit `changes`, `warnings` and `complete` with `preview`. A successful
+observation can include uncertain effects. Never execute the text as a script.
+[PostgreSQL preview limitations](../pact-postgresql/README.md#read-only-sql-preview)
 
 Errors return JSON such as `{"error":"invalid_request"}`.
 

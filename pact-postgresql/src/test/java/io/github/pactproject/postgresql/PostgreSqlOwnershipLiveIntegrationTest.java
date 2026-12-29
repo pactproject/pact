@@ -1,22 +1,16 @@
 package io.github.pactproject.postgresql;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
-import io.github.pactproject.api.WriteScopeVerifier;
 import io.github.pactproject.api.exception.BackendException;
 import io.github.pactproject.api.value.Value;
-import io.github.pactproject.api.exception.BackendDependencyException;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.ApplyException;
 import io.github.pactproject.filesystem.FileSystemStateProvider;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
-import io.github.pactproject.postgresql.api.PostgreSqlClient;
-import io.github.pactproject.postgresql.api.PostgreSqlClientException;
 import io.github.pactproject.postgresql.client.JdbcPostgreSqlClient;
-import io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan;
-import io.github.pactproject.postgresql.compile.PostgreSqlPolicy;
 import io.github.pactproject.postgresql.model.*;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -32,7 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -54,7 +47,7 @@ class PostgreSqlOwnershipLiveIntegrationTest {
                         attributes:
                           ownership: [schema, table]
                     """.formatted(fixture.a, fixture.database));
-            try (var core = new PactCore(List.of(fixture.backend()))) {
+            try (var core = fixture.backend()) {
                 var provider = new FileSystemStateProvider(file);
                 core.apply(provider.load());
                 fixture.assertOwner("table", "orders", fixture.a);
@@ -76,7 +69,7 @@ class PostgreSqlOwnershipLiveIntegrationTest {
                 var desired = new DataAccessCompiler().compile(List.of(spec));
                 core.apply(desired);
                 String objectVersion = fixture.scalar("SELECT xmin::text FROM pg_class WHERE oid='sales.orders'::regclass");
-                fixture.backend().prepareTransaction(desired, desired).apply();
+                core.apply(desired);
                 assertEquals(objectVersion, fixture.scalar("SELECT xmin::text FROM pg_class WHERE oid='sales.orders'::regclass"),
                         "Matching owners must not rewrite the object catalog");
                 for (var entry : Map.of("table", "orders", "sequence", "free_seq",
@@ -105,7 +98,7 @@ class PostgreSqlOwnershipLiveIntegrationTest {
             String newRole = fixture.database + "_ensured";
             try {
                 var invalid = new PactState(Set.of(valid, missing), Set.of(new Identity(ID, newRole, true, null, null, null)));
-                fixture.backend().prepareTransaction(PactState.empty(), invalid);
+                fixture.backend().preview(invalid);
                 assertEquals("0", fixture.scalar("SELECT count(*)::text FROM pg_catalog.pg_roles WHERE rolname='" + newRole + "'"));
                 fixture.assertOwner("table", "orders", fixture.config.username());
 
@@ -113,10 +106,9 @@ class PostgreSqlOwnershipLiveIntegrationTest {
                         Set.of(fixture.ownership(fixture.a, Map.of("function", "echo(integer)"), "function"),
                                 fixture.ownership(fixture.b, Map.of("function", "echo(int4)"), "function")),
                         Set.of(valid, fixture.ownership(fixture.b, Map.of("sequence", "orders_id_seq"), "sequence")))) {
-                    var rejected = new PactState(accesses, invalid.identities());
-                    var failure = assertThrows(BackendDependencyException.class,
-                            () -> fixture.backend().prepareTransaction(PactState.empty(), rejected));
-                    assertEquals(Map.of("database", fixture.database), failure.scope().target());
+                    var rejected = new PactState(accesses);
+                    assertThrows(io.github.pactproject.spi.BackendException.class,
+                            () -> fixture.backend().apply(rejected));
                     assertEquals("0", fixture.scalar("SELECT count(*)::text FROM pg_catalog.pg_roles WHERE rolname='" + newRole + "'"));
                     fixture.assertOwner("table", "orders", fixture.config.username());
                 }
@@ -139,15 +131,16 @@ class PostgreSqlOwnershipLiveIntegrationTest {
                         Map.of("permissions", Value.object(Map.of(
                                 "table", Value.set(Set.of(Value.string("SELECT")))))));
                 var desired = new PactState(Set.of(owned, selected), Set.of(new Identity(ID, ensured, true, null, null, null)));
-                fixture.backend().prepareTransaction(PactState.empty(), desired).apply();
+                var backend = fixture.backend();
+            backend.apply(desired);
                 fixture.assertOwner("table", "orders", ensured);
                 assertEquals("true", fixture.scalar("SELECT has_table_privilege('" + fixture.a + "', 'sales.orders', 'SELECT')::text"));
                 var changed = new PactState(Set.of(fixture.ownership(fixture.b, Map.of("table", "orders"), "table"), selected));
-                fixture.backend().prepareTransaction(desired, changed).apply();
+                backend.apply(changed);
                 assertEquals("false", fixture.scalar("SELECT has_table_privilege('" + fixture.a + "', 'sales.orders', 'SELECT')::text"));
                 assertEquals("false", fixture.scalar("SELECT has_schema_privilege('" + fixture.b + "', 'sales', 'USAGE')::text"),
                         "ACL revocation must not retain temporary schema access for the new owner");
-                fixture.backend().prepareTransaction(changed, PactState.empty()).apply();
+                backend.apply(PactState.empty());
             } finally {
                 // Drop database first so the ensured role has no owned objects/default ACLs.
                 fixture.executeAdmin("DROP DATABASE " + quote(fixture.database));
@@ -157,92 +150,12 @@ class PostgreSqlOwnershipLiveIntegrationTest {
     }
 
     @Test
-    void lostCommitResponseRestoresDeclaredOwnerButRetainsFirstAssignmentAndStartupReapplies() throws Exception {
-        try (var fixture = new Fixture()) {
-            var fail = new AtomicBoolean();
-            var client = new FaultingClient(fixture.client, fail);
-            var previous = new PactState(Set.of(fixture.ownership(fixture.a, Map.of("table", "orders"), "table")));
-            var desired = new PactState(Set.of(fixture.ownership(fixture.b, Map.of("table", "orders"), "table")));
-            try (var core = new PactCore(List.of(new PostgreSqlBackend(ID, client)))) {
-                core.apply(previous);
-                fail.set(true);
-                assertThrows(ApplyException.class, () -> core.apply(desired));
-                fixture.assertOwner("table", "orders", fixture.a);
-                core.apply(desired);
-                fixture.assertOwner("table", "orders", fixture.b);
-            }
-            try (var firstAssignment = new PactCore(List.of(new PostgreSqlBackend(ID, client)))) {
-                fail.set(true);
-                assertThrows(ApplyException.class, () -> firstAssignment.apply(previous));
-                fixture.assertOwner("table", "orders", fixture.a);
-            }
-            fixture.execute("ALTER TABLE sales.orders OWNER TO " + quote(fixture.b));
-            try (var restarted = new PactCore(List.of(fixture.backend()))) {
-                restarted.restoreAppliedState(previous);
-                restarted.apply(previous);
-                fixture.assertOwner("table", "orders", fixture.a);
-            }
-        }
-    }
-
-    @Test
-    void compensatesOwnerChangesAcrossDatabasesAfterFirstCommitAndAllowsRetry() throws Exception {
-        try (var first = new Fixture(); var second = new Fixture()) {
-            var previous = new PactState(Set.of(first.ownership(first.a, Map.of("table", "orders"), "table"),
-                    second.ownership(second.a, Map.of("table", "orders"), "table")));
-            var desired = new PactState(Set.of(first.ownership(first.b, Map.of("table", "orders"), "table"),
-                    second.ownership(second.b, Map.of("table", "orders"), "table")));
-            var fail = new AtomicBoolean();
-            try (var core = new PactCore(List.of(new PostgreSqlBackend(ID, new FaultingClient(first.client, fail))))) {
-                core.apply(previous);
-                fail.set(true);
-                assertThrows(ApplyException.class, () -> core.apply(desired));
-                assertFalse(fail.get(), "Fault must follow a real committed database update");
-                first.assertOwner("table", "orders", first.a);
-                second.assertOwner("table", "orders", second.a);
-                core.apply(desired);
-                first.assertOwner("table", "orders", first.b);
-                second.assertOwner("table", "orders", second.b);
-            }
-        }
-    }
-
-    @Test
     void securityDefinerRunsWithExplicitlyDeclaredOwner() throws Exception {
         try (var fixture = new Fixture()) {
             fixture.execute("CREATE FUNCTION sales.who() RETURNS name LANGUAGE sql SECURITY DEFINER AS 'SELECT current_user'");
             var state = new PactState(Set.of(fixture.ownership(fixture.a, Map.of("function", "who()"), "function")));
-            fixture.backend().prepareTransaction(PactState.empty(), state).apply();
+            fixture.backend().apply(state);
             assertEquals(fixture.a, fixture.scalar("SELECT sales.who()::text"));
-        }
-    }
-
-    private record FaultingClient(JdbcPostgreSqlClient delegate, AtomicBoolean fail) implements PostgreSqlClient {
-        @Override
-        public Map<String, PostgreSqlDatabasePlan> planPolicy(PostgreSqlPolicy policy, Set<Identity> identities)
-                throws PostgreSqlClientException {
-            return delegate.planPolicy(policy, identities);
-        }
-
-        @Override
-        public void synchronizePolicyDatabase(String database, List<PostgreSqlPolicy.Rule> rules,
-                String physicalScope, WriteScopeVerifier verifier) throws PostgreSqlClientException, BackendException {
-            delegate.synchronizePolicyDatabase(database, rules, physicalScope, verifier);
-            if (fail.compareAndSet(true, false)) throw new PostgreSqlClientException("Injected lost commit response");
-        }
-
-        public Set<Grant> getManagedGrants(Set<String> databases) throws PostgreSqlClientException {
-            return delegate.getManagedGrants(databases);
-        }
-        public Set<DefaultPrivilegeGrant> getManagedDefaultPrivileges(Set<DefaultPrivilegeScope> scopes) throws PostgreSqlClientException {
-            return delegate.getManagedDefaultPrivileges(scopes);
-        }
-        public void reconcileIdentities(Set<Identity> previous, Set<Identity> desired) throws PostgreSqlClientException {
-            delegate.reconcileIdentities(previous, desired);
-        }
-        public void synchronize(Set<String> databases, Set<Grant> desired, Set<DefaultPrivilegeGrant> defaults,
-                Set<DefaultPrivilegeScope> scopes, Set<DefaultPrivilegeOverride> overrides) throws PostgreSqlClientException {
-            delegate.synchronize(databases, desired, defaults, scopes, overrides);
         }
     }
 
@@ -267,7 +180,7 @@ class PostgreSqlOwnershipLiveIntegrationTest {
                     "CREATE FUNCTION sales.echo(text) RETURNS text LANGUAGE sql AS 'SELECT $1'",
                     "CREATE PROCEDURE sales.run() LANGUAGE sql AS 'SELECT 1'");
         }
-        PostgreSqlBackend backend() { return new PostgreSqlBackend(ID, client); }
+        UnitSession backend() { return new UnitSession(new PostgreSqlUnits(ID, client)); }
         Access ownership(String owner, Map<String, String> fields, String... levels) {
             var target = new java.util.HashMap<>(fields);
             target.put("database", database);

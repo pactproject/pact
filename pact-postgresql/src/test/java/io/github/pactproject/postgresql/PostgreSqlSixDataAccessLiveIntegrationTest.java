@@ -6,14 +6,11 @@ import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
-import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.StateReconciler;
-import io.github.pactproject.api.WriteScopeVerifier;
-import io.github.pactproject.api.exception.StateReconciliationException;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.CoreException;
+import io.github.pactproject.core.InMemoryUnitStore;
+import io.github.pactproject.core.UnitEngine;
 import io.github.pactproject.kubernetes.KubernetesStateProvider;
 import io.github.pactproject.kubernetes.config.KubernetesConfig;
+import io.github.pactproject.postgresql.client.JdbcPostgreSqlClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
@@ -50,7 +47,7 @@ class PostgreSqlSixDataAccessLiveIntegrationTest {
     private KubernetesClient kubernetesClient;
 
     @Test
-    void reconcilesSixScenarioResourcesAndPreservesSharedDatabaseAclWhenItsScopeIsReleased() throws Exception {
+    void reconcilesSixScenarioResourcesAndRevokesSharedDatabaseAclOnFinalRemoval() throws Exception {
         String suffix = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
         Names names = new Names(suffix);
         Pg product = new Pg(required("PACT_IT_SIXCR_PRODUCT_JDBC_URL"));
@@ -60,40 +57,37 @@ class PostgreSqlSixDataAccessLiveIntegrationTest {
         var seeded = new ArrayList<ResourceKey>();
         KubernetesConfig kubeConfig = new KubernetesConfig(GROUP, VERSION, "dataaccesses",
                 100, 30, List.of(20L, 50L, 100L), 0);
-        PostgreSqlBackendFactory factory = new PostgreSqlBackendFactory();
         try {
             setupProduct(product, names);
             setupOdn(odn, names);
-            try (PactCore core = new PactCore(List.of(
-                     factory.create(PRODUCT, Map.of("jdbc-url", product.url, "username", product.user(),
-                             "password", product.password())),
-                     factory.create(ODN, Map.of("jdbc-url", odn.url, "username", odn.user(),
-                             "password", odn.password()))));
-             KubernetesStateProvider provider = new KubernetesStateProvider(kubernetesClient, kubeConfig)) {
-            for (var declaration : declarations(names)) {
-                seed(declaration, seeded);
-            }
-            provider.start(reconciler(core));
-            for (ResourceKey key : seeded) await(() -> isReady(resource(key).get()));
+            try (var productUnits = new PostgreSqlUnits(PRODUCT, new JdbcPostgreSqlClient(
+                         new PostgreSqlConfig(product.url, product.user(), product.password())));
+                 var odnUnits = new PostgreSqlUnits(ODN, new JdbcPostgreSqlClient(
+                         new PostgreSqlConfig(odn.url, odn.user(), odn.password())));
+                 var provider = new KubernetesStateProvider(kubernetesClient, kubeConfig)) {
+                for (var declaration : declarations(names)) {
+                    seed(declaration, seeded);
+                }
+                provider.startUnits(new UnitEngine("six", new InMemoryUnitStore(),
+                            List.of(productUnits, odnUnits), Set.of(PRODUCT, ODN)));
+                await(() -> canLogin(odn, names.sharedDb1, names.user1, names.passwords.get(names.user1))
+                            && canLogin(odn, names.sharedDb1, names.user2, names.passwords.get(names.user2))
+                            && canLogin(product, names.sharedDb2, names.user3, names.passwords.get(names.user3)));
 
-            assertScenarioAccess(product, odn, names);
+                assertScenarioAccess(product, odn, names);
 
-            ResourceKey user1 = new ResourceKey("ns-user-1-" + suffix, "access-user-1-" + suffix);
-            resource(user1).delete();
-            await(() -> !hasTableSelect(odn, names.sharedDb1, names.user1, names.sharedTable)
-                    && hasTableSelect(odn, names.sharedDb1, names.user2, names.sharedTable));
-            assertTrue(roleExists(odn, names.user1), "Removing access must not remove the identity");
-            assertTrue(roleExists(odn, names.user2));
+                ResourceKey user1 = new ResourceKey("ns-user-1-" + suffix, "access-user-1-" + suffix);
+                resource(user1).delete();
+                await(() -> !hasTableSelect(odn, names.sharedDb1, names.user1, names.sharedTable)
+                        && hasTableSelect(odn, names.sharedDb1, names.user2, names.sharedTable));
+                assertTrue(roleExists(odn, names.user1), "Removing access must not remove the identity");
+                assertTrue(roleExists(odn, names.user2));
 
-            ResourceKey user2 = new ResourceKey("ns-user-2-" + suffix, "access-user-2-" + suffix);
-            resource(user2).delete();
-            await(() -> isAbsent(resource(user2).get()));
-            assertTrue(hasTableSelect(odn, names.sharedDb1, names.user2, names.sharedTable),
-                    "The final current reference releases shared_db_1 without revoking its committed ACL");
-            assertTrue(canRead(odn, names.sharedDb1, names.user2, names.passwords.get(names.user2), names.sharedTable));
-
-            // Removing one role's CR must not affect another role's current declaration in the shared DB.
-            assertTrue(hasTableSelect(odn, names.sharedDb1, names.user2, names.sharedTable));
+                ResourceKey user2 = new ResourceKey("ns-user-2-" + suffix, "access-user-2-" + suffix);
+                resource(user2).delete();
+                await(() -> isAbsent(resource(user2).get()));
+                await(() -> !hasTableSelect(odn, names.sharedDb1, names.user2, names.sharedTable));
+                assertTrue(roleExists(odn, names.user2));
             }
         } finally {
             for (ResourceKey key : seeded) {
@@ -239,44 +233,6 @@ class PostgreSqlSixDataAccessLiveIntegrationTest {
         return resource;
     }
 
-    private StateReconciler reconciler(PactCore core) {
-        return new StateReconciler() {
-            @Override public Set<String> currentSourceBackends() { return core.currentSourceBackends(); }
-            @Override public Map<String, String> appliedStateFormats() { return core.appliedStateFormats(); }
-            @Override public PactState restoreAppliedSnapshot(String id, PactState state, String format)
-                    throws StateReconciliationException {
-                try { return core.restoreAppliedSnapshot(id, state, format); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-            @Override public void restoreAppliedState(PactState state) throws StateReconciliationException {
-                try { core.restoreAppliedState(state); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-            @Override public void apply(PactState state) throws StateReconciliationException {
-                try { core.apply(state); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-            @Override public void reapply(PactState state) throws StateReconciliationException {
-                try { core.reapply(state); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-            @Override public void reconcile(PactState state, Set<String> deferred, boolean force)
-                    throws StateReconciliationException {
-                try { core.reconcile(state, deferred, force); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-            @Override public void reconcile(PactState state, Set<String> deferred, boolean force,
-                    WriteScopeVerifier verifier) throws StateReconciliationException {
-                try { core.reconcile(state, deferred, force, verifier); }
-                catch (CoreException failure) { throw stateFailure(failure); }
-            }
-        };
-    }
-
-    private static StateReconciliationException stateFailure(CoreException failure) {
-        return new StateReconciliationException(failure.getMessage(), failure, failure.backendId());
-    }
-
     private static void setupProduct(Pg pg, Names n) throws SQLException {
         for (String database : List.of(n.appDb1, n.appDb2, n.appDb3, n.sharedDb2)) createDatabase(pg, database);
         createRole(pg, n.creator, null);
@@ -351,11 +307,6 @@ class PostgreSqlSixDataAccessLiveIntegrationTest {
             statement.setString(1, role);
             try (var rows = statement.executeQuery()) { return rows.next(); }
         }
-    }
-
-    private static boolean isReady(GenericKubernetesResource resource) {
-        return resource != null && resource.getAdditionalProperties().get("status") instanceof Map<?, ?> status
-                && "Ready".equals(status.get("phase"));
     }
 
     private static boolean isAbsent(GenericKubernetesResource resource) { return resource == null; }

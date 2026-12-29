@@ -7,7 +7,13 @@ import java.util.List;
 import java.util.Map;
 import io.github.pactproject.api.value.Value;
 
-public interface ArtifactKeeperClient {
+public interface ArtifactKeeperClient extends AutoCloseable {
+
+    default String peerId() throws ArtifactKeeperClientException {
+        throw new ArtifactKeeperClientException("Cannot verify Artifact Keeper peer");
+    }
+
+    @Override default void close() {}
 
     List<ArtifactKeeperApiUser> getUsers() throws ArtifactKeeperClientException;
 

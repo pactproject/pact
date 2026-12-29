@@ -1,17 +1,11 @@
 package io.github.pactproject.app;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.SerializationFeature;
-import io.github.pactproject.api.BackendPreview;
-import io.github.pactproject.api.DiagnosticSanitizer;
-import io.github.pactproject.api.ManagedStateProvider;
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.PreviewBackend;
-import io.github.pactproject.api.PreviewStateProvider;
-import io.github.pactproject.api.PreviewStateProvider.SourceResource;
+import io.github.pactproject.api.UnitStateProvider.SourceResource;
 import io.github.pactproject.api.StateProvider;
-import io.github.pactproject.api.exception.BackendException;
-import io.github.pactproject.api.exception.StateProviderException;
+import io.github.pactproject.api.UnitStateProvider;
+import io.github.pactproject.core.UnitEngine;
+import io.github.pactproject.app.config.PactConfig;
 import io.github.pactproject.app.config.BackendConfig;
 import io.github.pactproject.app.config.PactConfigLoader;
 import io.github.pactproject.app.config.PactConfigValidator;
@@ -24,15 +18,22 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 final class PreviewCommand {
     static final String USAGE = "Usage: pact-preview <config> <plugins-directory> <backend-id>"
             + " [--upsert <manifest>] [--delete <namespace/name>]";
 
-    private PreviewCommand() {}
+    @FunctionalInterface
+    interface Stores {
+        io.github.pactproject.core.api.UnitStore open(io.github.pactproject.app.config.StateStoreConfig config)
+                throws PactApplicationException;
+    }
 
-    static int run(String[] args, PrintStream out, PrintStream error) {
+    private final Stores stores;
+    PreviewCommand() { this(config -> UnitRuntime.store(config, true)); }
+    PreviewCommand(Stores stores) { this.stores = stores; }
+
+    int run(String[] args, PrintStream out, PrintStream error) {
         Options options;
         try {
             options = Options.parse(args);
@@ -43,9 +44,11 @@ final class PreviewCommand {
 
         try {
             Report report = observe(options);
-            var mapper = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
-            out.println(mapper.writerWithDefaultPrettyPrinter().writeValueAsString(report));
-            return report.complete() ? 0 : 1;
+            report.units().forEach((id, unit) -> {
+                out.printf("=== %s / %s ===%n", report.backendId(), id);
+                out.println(unit.preview().isEmpty() ? "No changes." : unit.preview());
+            });
+            return 0;
         } catch (PactApplicationException failure) {
             error.println(failure.getMessage());
         } catch (Exception failure) {
@@ -55,11 +58,11 @@ final class PreviewCommand {
         return 1;
     }
 
-    static Report observe(Options options) throws Exception {
+    Report observe(Options options) throws Exception {
         return observe(options, options.upserts().stream().map(Path::toString).toList());
     }
 
-    static Report observe(Options options, List<String> upsertNames) throws Exception {
+    Report observe(Options options, List<String> upsertNames) throws Exception {
         var config = new PactConfigLoader().load(options.config());
         new PactConfigValidator().validate(config);
         var selected = config.backends().stream()
@@ -71,68 +74,70 @@ final class PreviewCommand {
             var providerConfig = config.stateProvider();
             var provider = registry.stateProviderFactory(providerConfig.type()).create(providerConfig.config());
             try {
-                if (!(provider instanceof PreviewStateProvider previewProvider)) {
-                    throw new PactApplicationException("Configured state provider does not support preview", null);
-                }
-                var backendFactory = registry.backendFactory(selected.type());
-                try (var backend = backendFactory.create(selected.id(), selected.config())) {
-                    if (!(backend instanceof PreviewBackend previewBackend)) {
-                        throw new PactApplicationException("Selected backend does not support preview", null);
-                    }
-                    return plan(options, upsertNames, providerConfig.type(), previewProvider, selected, previewBackend);
-                }
+                return plan(options, upsertNames, config, registry, provider, selected);
+            } catch (io.github.pactproject.api.exception.StateProviderException failure) {
+                throw new PactApplicationException("Cannot read preview source", failure);
             } finally {
                 close(provider);
             }
         }
     }
 
-    private static void close(StateProvider provider) {
-        if (provider instanceof ManagedStateProvider managed) {
-            managed.close();
-        }
+    private static void close(StateProvider provider) throws Exception {
+        if (provider instanceof AutoCloseable closeable) closeable.close();
     }
 
-    private static Report plan(Options options, List<String> upsertNames, String providerType, PreviewStateProvider provider,
-            BackendConfig selected, PreviewBackend backend) throws PactApplicationException {
+    private Report plan(Options options, List<String> upserts, PactConfig config, PluginRegistry registry,
+                                    StateProvider provider, BackendConfig selected) throws Exception {
         var started = Instant.now();
-        PreviewStateProvider.PreviewStates states;
-        try {
-            states = provider.preview(options.upserts(), options.deletes());
-        } catch (StateProviderException failure) {
-            // A parser or provider exception can embed manifest content or a Secret response.
-            throw new PactApplicationException("Could not read and compile the current and proposed declarations", null);
+        var store = stores.open(config.stateStore());
+        var ids = new java.util.HashSet<String>();
+        var scopes = new java.util.HashSet<String>();
+        for (var entry : config.backends()) {
+            var factory = registry.backendFactory(entry.type());
+            ids.add(entry.id());
+            if (factory.tracksEmptyTargets()) scopes.add(entry.id());
         }
-        BackendPreview result;
-        try {
-            result = backend.preview(backendState(states.current(), selected.id()),
-                    backendState(states.proposed(), selected.id()));
-        } catch (BackendException failure) {
-            var secrets = selected.config().values().toArray(String[]::new);
-            throw new PactApplicationException("Could not preview backend: "
-                    + DiagnosticSanitizer.redact(failure.getMessage(), secrets), null);
+        PactState proposed;
+        List<SourceResource> resources;
+        if (provider instanceof UnitStateProvider managed) {
+            var states = managed.previewUnits(options.upserts(), options.deletes(), ids, scopes);
+            proposed = states.proposed();
+            resources = states.currentResources();
+        } else {
+            if (!upserts.isEmpty() || !options.deletes().isEmpty()) {
+                throw new PactApplicationException("This provider does not support unit preview overlays", null);
+            }
+            proposed = provider.load().withoutSecrets();
+            resources = List.of();
         }
-        var complete = result.incompleteReasons().isEmpty();
-        var source = new Source(providerType, states.currentResources(),
-                upsertNames, options.deletes());
-        return new Report(selected.id(), source, started.toString(), Instant.now().toString(),
-                result.actual(), result.desired(), complete ? result.sql() : List.of(),
-                complete, result.incompleteReasons());
+        var snapshot = UnitStateProvider.Snapshot.of(proposed, "preview");
+        if (!ids.containsAll(snapshot.declarations().keySet())) throw new PactApplicationException("Unknown backend in preview source", null);
+        var factory = registry.backendFactory(selected.type());
+        var source = new Source(config.stateProvider().type(), resources, upserts, options.deletes());
+        var reports = new java.util.LinkedHashMap<String, UnitPreview>();
+        var peers = new ArrayList<io.github.pactproject.spi.Backend<PactState>>();
+        try {
+            for (var entry : config.backends()) {
+                if (entry.type().equals(selected.type())) peers.add(factory.create(entry.id(), entry.config()));
+            }
+            var engine = new UnitEngine(config.stateStore().installationId(), store, peers, java.util.Set.of());
+            for (var result : engine.preview(selected.id(), snapshot)) {
+                if (result.failure().isPresent()) {
+                    throw new PactApplicationException("Cannot preview unit " + result.unitId(), null);
+                }
+                reports.put(result.unitId(), new UnitPreview(result.report().orElseThrow()));
+            }
+        } finally {
+            for (var peer : peers.reversed()) peer.close();
+        }
+        return new Report(selected.id(), source, started.toString(), Instant.now().toString(), reports);
     }
 
-    static PactState backendState(PactState state, String backendId) {
-        return new PactState(
-                state.accesses().stream().filter(access -> access.resource().backendId().equals(backendId))
-                        .collect(Collectors.toUnmodifiableSet()),
-                state.identities().stream().filter(identity -> identity.backendId().equals(backendId))
-                        .map(identity -> identity.withoutPassword()).collect(Collectors.toUnmodifiableSet()),
-                state.resourceScopes().stream().filter(resource -> resource.backendId().equals(backendId))
-                        .collect(Collectors.toUnmodifiableSet()));
-    }
+    record UnitPreview(String preview) {}
 
     record Report(String backendId, Source source, String observationStartedAt, String observedAt,
-            Map<String, ?> actual, Map<String, ?> desired,
-            List<BackendPreview.SqlStatement> sql, boolean complete, List<String> incompleteReasons) {}
+            Map<String, UnitPreview> units) {}
 
     private record Source(String provider, List<SourceResource> currentResources,
             List<String> upserts, List<String> deletes) {}

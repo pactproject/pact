@@ -1,15 +1,14 @@
 package io.github.pactproject.elasticsearch;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.SecretValue;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.elasticsearch.api.ElasticsearchClient;
 import io.github.pactproject.elasticsearch.api.ElasticsearchClientException;
@@ -28,56 +27,41 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ElasticsearchBackendTest {
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(ElasticsearchReconciliationMode.class)
-    void removedPreviousUserDoesNotBlockOwnedRoleCleanupOrTouchOtherUsers(ElasticsearchReconciliationMode mode) throws Exception {
+    private static final com.fasterxml.jackson.databind.ObjectMapper MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
+    @Test
+    void removedPreviousUserDoesNotBlockOwnedRoleCleanupOrTouchOtherUsers() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice"));
         client.users.put("bob", user("bob", "foreign"));
-        var backend = backend(client, "require", mode);
+        var backend = backend(client, "require");
         var previous = state(access("alice", "logs-*", "read"));
         backend.apply(previous);
         var bob = client.users.get("bob").deepCopy();
         client.users.remove("alice");
-        backend.prepareTransaction(previous, PactState.empty(), Set.of(previous)).apply();
+        backend.apply(PactState.empty());
         assertFalse(client.roles.containsKey(roleName("alice")));
         assertFalse(client.users.containsKey("alice"));
         assertEquals(bob, client.users.get("bob"));
     }
 
-    @Test void missingDesiredUserAfterPrepareFailsBeforeAnyOtherUserCanBeEnsured() throws Exception {
+    @Test
+    void recreatedNativeUsernameFollowsCurrentProfileWithoutCreatingOrRotatingCredentials() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice"));
-        var desired = new PactState(Set.of(access("alice", "logs-*", "read")),
-                Set.of(new Identity("search", "new-user", true, null, null, null)));
-        var pending = backend(client, "ensure").prepareTransaction(PactState.empty(), desired);
-        client.users.remove("alice");
-        assertThrows(BackendOperationException.class, pending::apply);
-        assertEquals(0, client.writes);
-        assertFalse(client.users.containsKey("new-user"));
-        assertTrue(client.roles.isEmpty());
-    }
-
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(ElasticsearchReconciliationMode.class)
-    void recreatedNativeUsernameFollowsCurrentProfileWithoutCreatingOrRotatingCredentials(ElasticsearchReconciliationMode mode) throws Exception {
-        var client = new FakeClient();
-        client.users.put("alice", user("alice"));
-        var backend = backend(client, "require", mode);
+        var backend = backend(client, "require");
         var desired = state(access("alice", "logs-*", "read"));
-        var pending = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         var replacement = user("alice", "foreign");
         replacement.put("full_name", "Replacement account");
         replacement.put("enabled", false);
         client.users.put("alice", replacement);
-        pending.apply();
+        backend.apply(desired);
         assertEquals("Replacement account", client.users.get("alice").path("full_name").asText());
         assertFalse(client.users.get("alice").path("enabled").asBoolean());
-        assertEquals(mode == ElasticsearchReconciliationMode.MANAGED ? Set.of("foreign", roleName("alice"))
-                : Set.of(roleName("alice")), client.rolesOf("alice"));
+        assertEquals(Set.of(roleName("alice")), client.rolesOf("alice"));
         assertTrue(client.passwordsUsedOnCreate.isEmpty());
         assertTrue(client.passwordUpdates.isEmpty());
-        pending.rollback();
+        backend.apply(PactState.empty());
         assertFalse(client.roles.containsKey(roleName("alice")));
         assertTrue(client.users.containsKey("alice"));
     }
@@ -86,64 +70,43 @@ class ElasticsearchBackendTest {
         var client = new FakeClient();
         client.users.put("alice", user("alice"));
         client.roles.put("shared", MAPPER.createObjectNode());
-        var pending = backend(client, "require").prepareTransaction(PactState.empty(), state(cluster("alice", null, "shared")));
+        var backend = backend(client, "require");
+        var desired = state(cluster("alice", null, "shared"));
+        backend.preview(desired);
         var replacement = MAPPER.createObjectNode().put("external_generation", 2);
         client.roles.put("shared", replacement);
-        pending.apply();
+        backend.apply(desired);
         assertEquals(replacement, client.roles.get("shared"));
         assertEquals(Set.of("shared"), client.rolesOf("alice"));
     }
 
-    @org.junit.jupiter.params.ParameterizedTest
-    @org.junit.jupiter.params.provider.EnumSource(ElasticsearchReconciliationMode.class)
-    void recoveryRemovesAssignmentsOfAttemptedUsersOutsidePreviousAndCurrentState(ElasticsearchReconciliationMode mode)
-            throws Exception {
-        var client = new FakeClient();
-        client.users.put("alice", user("alice"));
-        client.users.put("bob", user("bob", "attempted-role", "foreign"));
-        var backend = backend(client, "require", mode);
-        var previous = state(access("alice", "old-*", "read"));
-        backend.apply(previous);
-        var attempted = state(new Access("bob", new Resource("search", Map.of("cluster", "*")),
-                Map.of("roles", Value.set(Set.of(Value.string("attempted-role"))))));
-        var transaction = backend.prepareTransaction(previous, state(access("alice", "new-*", "write")), Set.of(attempted));
-        transaction.apply();
-        assertEquals(mode == ElasticsearchReconciliationMode.MANAGED ? Set.of("foreign") : Set.of(), client.rolesOf("bob"));
-        transaction.rollback();
-        assertEquals(mode == ElasticsearchReconciliationMode.MANAGED ? Set.of("foreign") : Set.of(), client.rolesOf("bob"));
-        assertEquals(Set.of(roleName("alice")), client.rolesOf("alice"));
-        assertTrue(client.roles.get(roleName("alice")).toString().contains("old-*"));
-    }
-
-    private static final ObjectMapper MAPPER = new ObjectMapper();
-
     @Test
-    void assignsOwnedRoleAndPreservesUnrelatedRolesThenRemovesOnlyItsRole()
+    void assignsOnlyOwnedRoleAndPreservesProfileDuringRevocation()
             throws Exception {
         FakeClient client = new FakeClient();
         client.users.put("alice", user("alice", "other-role", "ops"));
-        ElasticsearchBackend backend = backend(client, "require");
+        UnitSession backend = backend(client, "require");
         PactState desired = state(access("alice", "logs-*", "read"));
 
-        backend.prepareTransaction(PactState.empty(), desired).apply();
+        backend.apply(desired);
         String role = roleName("alice");
         assertTrue(client.roles.containsKey(role));
         assertTrue(client.roles.get(role).path("metadata")
                 .path("pact_managed_by").asText().equals("pact"));
-        assertEquals(Set.of("other-role", "ops", role), client.rolesOf("alice"));
+        assertEquals(Set.of(role), client.rolesOf("alice"));
         assertEquals("unchanged", client.users.get("alice")
                 .path("metadata").path("note").asText());
 
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertFalse(client.roles.containsKey(role));
-        assertEquals(Set.of("other-role", "ops"), client.rolesOf("alice"));
+        assertEquals(Set.of(), client.rolesOf("alice"));
     }
 
     @Test
     void ensureCreatesUserWithUnusableRandomPasswordAndLeavesUserOnRemoval()
             throws Exception {
         FakeClient client = new FakeClient();
-        ElasticsearchBackend backend = backend(client, "ensure");
+        UnitSession backend = backend(client, "ensure");
         PactState initial = new PactState(
                 Set.of(access("ensure-user", "logs-*", "read")),
                 Set.of(new Identity(
@@ -151,11 +114,11 @@ class ElasticsearchBackendTest {
                 ))
         );
 
-        backend.prepareTransaction(PactState.empty(), initial).apply();
+        backend.apply(initial);
         assertNotNull(client.users.get("ensure-user"));
         assertTrue(client.users.get("ensure-user").path("roles").isArray());
         assertFalse(client.users.get("ensure-user").has("password"));
-        backend.prepareTransaction(initial, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertFalse(client.roles.containsKey(roleName("ensure-user")));
         assertNotNull(client.users.get("ensure-user"));
     }
@@ -164,7 +127,7 @@ class ElasticsearchBackendTest {
     void createsUserWithSecretAndRotatesOnlyWhenSecretVersionChanges()
             throws Exception {
         FakeClient client = new FakeClient();
-        ElasticsearchBackend backend = backend(client, "ensure");
+        UnitSession backend = backend(client, "ensure");
         Identity oldIdentity = identity("1", "old-password");
         PactState oldState = state(
                 oldIdentity,
@@ -177,26 +140,21 @@ class ElasticsearchBackendTest {
                 rotatedIdentity,
                 access("alice", "logs-*", "read")
         );
-        backend.prepareTransaction(oldState, rotatedState).apply();
+        backend.apply(rotatedState);
         assertEquals("new-password", client.passwordUpdates.get("alice"));
 
         client.passwordUpdates.clear();
         Identity sameVersion = identity("2", "not-applied");
-        backend.prepareTransaction(
-                rotatedState,
-                state(
+        backend.apply(state(
                         sameVersion,
                         access("alice", "logs-*", "read")
-                )
-        ).apply();
+                ));
         assertFalse(client.passwordUpdates.containsKey("alice"));
 
         FakeClient creationClient = new FakeClient();
-        ElasticsearchBackend creationBackend =
+        UnitSession creationBackend =
                 backend(creationClient, "ensure");
-        creationBackend.prepareTransaction(
-                PactState.empty(),
-                state(
+        creationBackend.apply(state(
                         new Identity(
                                 "search",
                                 "new-user",
@@ -206,8 +164,7 @@ class ElasticsearchBackendTest {
                                 new SecretValue("created-password")
                         ),
                         access("new-user", "logs-*", "read")
-                )
-        ).apply();
+                ));
         assertEquals(
                 "created-password",
                 creationClient.passwordsUsedOnCreate.get("new-user")
@@ -217,10 +174,10 @@ class ElasticsearchBackendTest {
     @Test
     void requiresEnsureIdentityAndRefusesUnownedRoleCollision() {
         FakeClient client = new FakeClient();
-        ElasticsearchBackend backend = backend(client, "ensure");
+        UnitSession backend = backend(client, "ensure");
         PactState withoutEnsure = state(access("alice", "logs-*", "read"));
-        assertThrows(ValidationException.class, () ->
-                backend.prepareTransaction(PactState.empty(), withoutEnsure));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () ->
+                backend.apply(withoutEnsure));
 
         String roleName = roleName("alice");
         ObjectNode unmanaged = MAPPER.createObjectNode();
@@ -232,66 +189,57 @@ class ElasticsearchBackendTest {
                         "search", "alice", true, null, null, null
                 ))
         );
-        assertThrows(ValidationException.class, () ->
-                backend.prepareTransaction(PactState.empty(), desired));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () ->
+                backend.apply(desired));
         assertEquals("other", client.roles.get(roleName)
                 .path("metadata").path("owner").asText());
     }
 
     @Test
-    void refusesRoleThatBecomesUnmanagedAfterPreparation() throws Exception {
+    void refusesRoleThatBecomesUnmanagedAfterPreview() throws Exception {
         FakeClient client = new FakeClient();
         client.users.put("alice", user("alice"));
-        ElasticsearchBackend backend = backend(client, "require");
+        UnitSession backend = backend(client, "require");
         PactState desired = state(access("alice", "logs-*", "read"));
-        var transaction = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
 
         ObjectNode unmanaged = MAPPER.createObjectNode();
         unmanaged.putObject("metadata").put("owner", "other");
         client.roles.put(roleName("alice"), unmanaged);
 
-        assertThrows(BackendOperationException.class, transaction::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals("other", client.roles.get(roleName("alice"))
                 .path("metadata").path("owner").asText());
     }
 
     @Test
-    void rollsBackCreatedRoleAndUserAssignmentAfterApplyFailure()
+    void removesCreatedRoleAndUserAssignmentAfterApplyFailure()
             throws Exception {
         FakeClient client = new FakeClient();
         client.users.put("alice", user("alice", "external"));
         client.failUserUpdate = true;
-        ElasticsearchBackend backend = backend(client, "require");
+        UnitSession backend = backend(client, "require");
         PactState desired = state(access("alice", "logs-*", "read"));
-        var transaction = backend.prepareTransaction(PactState.empty(), desired);
-        assertThrows(BackendOperationException.class, transaction::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
 
         client.failUserUpdate = false;
-        transaction.rollback();
+        backend.apply(PactState.empty());
         assertFalse(client.roles.containsKey(roleName("alice")));
-        assertEquals(Set.of("external"), client.rolesOf("alice"));
+        assertEquals(Set.of(), client.rolesOf("alice"));
     }
 
-    private static ElasticsearchBackend backend(
-            FakeClient client,
-            String principalMode
-    ) {
-        return backend(client, principalMode, ElasticsearchReconciliationMode.MANAGED);
-    }
-
-    private static ElasticsearchBackend backend(FakeClient client, String principalMode,
-            ElasticsearchReconciliationMode mode) {
-        return new ElasticsearchBackend(
+    private static UnitSession backend(FakeClient client, String principalMode) {
+        return new UnitSession(new ElasticsearchUnits(
                 "search",
                 new ElasticsearchConfig(
                         URI.create("http://localhost:9200"),
                         "pact",
                         "secret",
                         null,
-                        principalMode, mode, null
+                        principalMode
                 ),
                 client
-        );
+        ));
     }
 
     private static PactState state(Access... accesses) {
@@ -349,6 +297,7 @@ class ElasticsearchBackendTest {
     }
 
     private static final class FakeClient implements ElasticsearchClient {
+        @Override public String clusterUuid() { return "test-cluster"; }
         private final Map<String, JsonNode> roles = new HashMap<>();
         private final Map<String, JsonNode> users = new HashMap<>();
         private final Map<String, String> passwordsUsedOnCreate =
@@ -398,6 +347,8 @@ class ElasticsearchBackendTest {
             }
             ObjectNode stored = definition.deepCopy();
             stored.put("username", username);
+            if (!stored.has("enabled")) stored.put("enabled", true);
+            if (!stored.has("metadata")) stored.putObject("metadata");
             if (definition.hasNonNull("password")) {
                 passwordsUsedOnCreate.put(
                         username,
@@ -446,58 +397,56 @@ class ElasticsearchBackendTest {
         client.roles.put("monitoring_user", shared);
         var backend = backend(client, "require");
         var desired = state(access("alice", "logs-*", "read"), cluster("alice", "monitor", "monitoring_user"));
-        var transaction = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         assertEquals(0, client.writes, "Preparation must be read-only");
-        transaction.apply();
-        assertEquals(Set.of("external", "monitoring_user", roleName("alice")), client.rolesOf("alice"));
+        backend.apply(desired);
+        assertEquals(Set.of("monitoring_user", roleName("alice")), client.rolesOf("alice"));
         assertEquals("monitor", client.roles.get(roleName("alice")).path("cluster").get(0).asText());
         assertEquals(shared, client.roles.get("monitoring_user"));
         int writes = client.writes;
-        backend.prepareTransaction(desired, desired).apply();
+        backend.apply(desired);
         assertEquals(writes, client.writes, "Repeated reconciliation must not write unchanged roles/users");
-        backend.prepareTransaction(desired, PactState.empty()).apply();
-        assertEquals(Set.of("external"), client.rolesOf("alice"));
+        backend.apply(PactState.empty());
+        assertEquals(Set.of(), client.rolesOf("alice"));
         assertEquals(shared, client.roles.get("monitoring_user"));
     }
 
     @Test
-    void authoritativeModeRestrictsOnlyDeclaredUsersAndRollbackReappliesEmptyPreviousState() throws Exception {
+    void authoritativeModeRestrictsOnlyDeclaredUsersAndFinalRemovalClearsAssignments() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice", "external", "mixed-cluster-and-index"));
         client.users.put("bob", user("bob", "external"));
         client.roles.put("monitoring_user", MAPPER.createObjectNode());
-        var backend = backend(client, "require", ElasticsearchReconciliationMode.AUTHORITATIVE);
+        var backend = backend(client, "require");
         var desired = state(cluster("alice", null, "monitoring_user"));
-        var tx = backend.prepareTransaction(PactState.empty(), desired);
-        tx.apply();
+        backend.apply(desired);
         assertEquals(Set.of("monitoring_user"), client.rolesOf("alice"));
         assertEquals(Set.of("external"), client.rolesOf("bob"));
         assertFalse(client.roles.containsKey(roleName("alice")), "Roles-only declarations need no empty generated role");
-        tx.rollback();
+        backend.apply(PactState.empty());
         assertEquals(Set.of(), client.rolesOf("alice"));
         assertEquals(Set.of("external"), client.rolesOf("bob"));
-        backend.prepareTransaction(PactState.empty(), desired).apply();
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(desired);
+        backend.apply(PactState.empty());
         assertEquals(Set.of(), client.rolesOf("alice"));
         assertTrue(client.roles.containsKey("monitoring_user"));
     }
 
     @Test
-    void rollbackRestoresDeclaredPrivilegesEvenIfApplyDidNotRewriteDriftedRole() throws Exception {
+    void retryRestoresDeclaredPrivilegesEvenIfApplyDidNotRewriteDriftedRole() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice"));
-        var backend = backend(client, "require", ElasticsearchReconciliationMode.AUTHORITATIVE);
+        var backend = backend(client, "require");
         var previous = state(access("alice", "logs-*", "read"));
-        backend.prepareTransaction(PactState.empty(), previous).apply();
+        backend.apply(previous);
         JsonNode expected = client.roles.get(roleName("alice")).deepCopy();
         var drifted = (ObjectNode) expected.deepCopy();
         ((ObjectNode) drifted.path("indices").get(0)).putArray("privileges").add("write");
         client.roles.put(roleName("alice"), drifted);
         client.users.put("alice", user("alice", roleName("alice"), "external"));
         var desired = state(access("alice", "logs-*", "write"));
-        var transaction = backend.prepareTransaction(previous, desired);
-        transaction.apply();
-        transaction.rollback();
+        backend.apply(desired);
+        backend.apply(previous);
         assertEquals(expected, client.roles.get(roleName("alice")));
         assertEquals(Set.of(roleName("alice")), client.rolesOf("alice"));
     }
@@ -506,7 +455,7 @@ class ElasticsearchBackendTest {
     void rejectsExplicitPostgreSqlRoleMembershipEvenWhenEmpty() {
         var client = new FakeClient();
         var identity = new Identity("search", "alice", true, null, null, null, java.util.Optional.of(Set.of()));
-        var failure = assertThrows(ValidationException.class, () -> backend(client, "ensure").apply(state(identity)));
+        var failure = assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend(client, "ensure").apply(state(identity)));
         assertTrue(failure.getMessage().contains("roleMemberships"));
         assertEquals(0, client.writes);
     }
@@ -516,62 +465,57 @@ class ElasticsearchBackendTest {
         var client = new FakeClient();
         var backend = backend(client, "ensure");
         var desired = state(new Identity("search", "alice", true, null, null, null));
-        var tx = backend.prepareTransaction(PactState.empty(), desired);
-        tx.apply();
+        backend.apply(desired);
         assertEquals(Set.of(), client.rolesOf("alice"));
         assertTrue(client.roles.isEmpty());
         assertTrue(client.passwordsUsedOnCreate.get("alice").length() >= 40);
         int writes = client.writes;
-        backend.prepareTransaction(desired, desired).apply();
+        backend.apply(desired);
         assertEquals(writes, client.writes);
         assertTrue(client.passwordUpdates.isEmpty());
-        tx.rollback();
-        assertNotNull(client.getUser("alice"), "Created accounts outlive rollback");
+        backend.apply(PactState.empty());
+        assertNotNull(client.getUser("alice"), "Created accounts survive grant removal");
     }
 
     @Test
-    void rejectsAllBadReferencesBeforeWritingAnyUserOrRole() throws Exception {
+    void invalidUserDoesNotBlockIndependentIdentity() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice"));
         var backend = backend(client, "ensure");
         var ensure = new Identity("search", "new-user", true, null, null, null);
         for (Access bad : Set.of(access("alice", "logs-*", "not_a_privilege"),
                 cluster("alice", "not_a_cluster_privilege"), cluster("alice", null, "missing_role"))) {
-            assertThrows(ValidationException.class, () -> backend.prepareTransaction(PactState.empty(), state(ensure, bad)));
-            assertEquals(0, client.writes);
-            assertFalse(client.users.containsKey("new-user"));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(state(ensure, bad)));
+            assertTrue(client.rolesOf("alice").isEmpty());
+            assertTrue(client.users.containsKey("new-user"));
         }
-        assertThrows(ValidationException.class, () -> backend.prepareTransaction(PactState.empty(),
-                state(new Identity("search", "alice", true, "ns/secret#password", "1", null))));
-        assertEquals(0, client.writes);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(state(new Identity("search", "alice", true, "ns/secret#password", "1", null))));
+        assertFalse(client.passwordUpdates.containsKey("alice"));
     }
 
     @Test
-    void rechecksDeletedRoleBeforeAnyWritesAndUnstartedRollbackDoesNothing() throws Exception {
+    void rechecksDeletedRoleBeforeAnyWrites() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice", "external"));
         client.roles.put("monitoring_user", MAPPER.createObjectNode());
         var backend = backend(client, "require");
-        var tx = backend.prepareTransaction(PactState.empty(), state(cluster("alice", "monitor", "monitoring_user")));
+        var desired = state(cluster("alice", "monitor", "monitoring_user"));
+        backend.preview(desired);
         client.roles.remove("monitoring_user");
-        assertThrows(BackendOperationException.class, tx::apply);
-        tx.rollback();
-        assertEquals(0, client.writes);
-        var unstarted = backend.prepareTransaction(PactState.empty(), state(access("alice", "logs-*", "read")));
-        unstarted.rollback();
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(0, client.writes);
     }
 
     @Test
-    void managedRollbackPreservesForeignAssignmentsAddedAfterPrepare() throws Exception {
+    void cleanupRevokesManualAssignmentsAddedAfterAdoption() throws Exception {
         var client = new FakeClient();
         client.users.put("alice", user("alice", "external"));
         client.roles.put("monitoring_user", MAPPER.createObjectNode());
-        var tx = backend(client, "require").prepareTransaction(PactState.empty(), state(cluster("alice", "monitor", "monitoring_user")));
-        tx.apply();
+        var backend = backend(client, "require");
+        backend.apply(state(cluster("alice", "monitor", "monitoring_user")));
         ((ObjectNode) client.users.get("alice")).withArray("roles").add("concurrent-ops");
-        tx.rollback();
-        assertEquals(Set.of("external", "concurrent-ops"), client.rolesOf("alice"));
+        backend.apply(PactState.empty());
+        assertEquals(Set.of(), client.rolesOf("alice"));
         assertFalse(client.roles.containsKey(roleName("alice")));
     }
 
@@ -581,8 +525,7 @@ class ElasticsearchBackendTest {
         var reserved = user("elastic", "superuser");
         reserved.withObject("/metadata").put("_reserved", true);
         client.users.put("elastic", reserved);
-        assertThrows(ValidationException.class, () -> backend(client, "ensure").prepareTransaction(PactState.empty(),
-                state(new Identity("search", "elastic", true, null, null, null))));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend(client, "ensure").apply(state(new Identity("search", "elastic", true, null, null, null))));
         assertEquals(0, client.writes);
     }
 

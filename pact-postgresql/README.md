@@ -1,8 +1,138 @@
 # PACT PostgreSQL backend
 
-This page documents the PostgreSQL plugin in the checked-out source. See the
-[policy specification](SPEC.ru.md) and [declaration scenarios](SPEC-SCENARIOS.ru.md)
-for the detailed contract.
+### PACT 14
+
+For an existing database, the [read-only adoption tool](../tools/postgresql/README.md)
+is distributed separately. It checks exact, wildcard and native default privilege
+drafts. Review the additional grants on future objects in `review.json` before
+choosing `recommended.yaml`. Run preview again with the full source and checkpoint store.
+
+With [stateStore](../docs/run-14.ru.md) the app runs `PostgreSqlUnits`
+through `UnitEngine`. Supply all per-source PactState values
+for one backend ID and a single writer. Explicit resource scopes participate
+even without accesses. Each database stores its name and
+physical binding. Each pass validates references and compares the live ACL even
+when declarations are unchanged. Replacement and disappearance of a
+previously tracked database block automatic adoption or cleanup.
+Each database unit holds its own rules and bindings for one pass.
+
+The plugin registers a cluster unit before database units when identities
+or a cluster checkpoint exist. The installation reserves the PostgreSQL
+system identifier for one backend ID. Each database validates locally after
+role reconciliation. A cluster failure stops dependent database writes.
+An invalid database can leave a role created and siblings applied.
+The cluster checkpoint stores cluster identity and password reference
+versions. Uncertain password changes invalidate the affected versions for retry.
+Dropping the last identity releases the checkpoint without deleting roles
+or revoking memberships. Explicit empty memberships still request clearing.
+
+Preview shows projected SQL where predictable. Each database unit applies in
+one JDBC transaction on one connection to that database. Under the advisory
+lock it checks the physical scope, resolves roles, owners and default ACL
+categories, and plans against live ACLs. The checkpoint covers previous and
+current default bindings before the first write, even for an empty plan.
+A failed checkpoint aborts the transaction. A missing creator or schema fails
+only that database. The cluster unit may already have applied role changes.
+An empty plan requires no second catalog read. Mutations still require
+verification and native cascades can require additional reads. A lost response leaves
+an accepted binding for retry. Database errors list contributing declarations.
+Successful siblings remain confirmed.
+
+#### Server-side direct ACL comparison
+
+For database units, [acl-diff.sql](src/main/resources/io/github/pactproject/postgresql/client/acl-diff.sql)
+receives bound text arrays with one row per rule path and privilege.
+It resolves object selectors, owner filters and ancestor grants and compares
+the resulting permissions with the direct ACLs of the entire database
+scope. An empty set of declarations still scans for revocations. Columns
+without ACLs can be skipped when no column selectors are present.
+The query returns only differences. The unit preview contains the SQL and
+warnings and can omit the catalog and grant sets.
+
+Java resolves the native default ACL categories and their previous physical
+bindings, checks role references, renders DDL and manages the transaction.
+Exact rules with an empty permission list suppress default-derived grants
+at that level. Native defaults and direct ACLs are verified after a write.
+
+All v14 database units use the same SQL comparison, including exact routine
+signatures and version-specific MAINTAIN checks on matched targets. Ownership
+rules still load the object catalog in Java to validate dependencies and
+project owners by type and OID. After ALTER OWNER the unit verifies object
+identities and projected owners and compares live ACLs again.
+
+A preview is incomplete if delegated grants, a potential column cascade,
+a grantor rewrite or unresolved identity effects make the DDL uncertain.
+After a potentially cascading revoke, apply recomputes missing grants in the
+same transaction before granting. SQL errors abort the unit.
+
+#### Schema defaults in the v14 unit adapter
+
+PACT 14 accepts schema-level `defaultPrivileges` rules.
+
+```yaml
+spec:
+  resources:
+    - analytics-db:
+        database: analytics
+        schema: sales
+      access:
+        - users: [analyst]
+          defaultPrivileges:
+            permissions:
+              table: [SELECT, UPDATE]
+```
+
+One exact schema rule manages the native default ACL for the creator and
+the direct grants on matching objects owned by that creator after planned
+ownership changes. An explicit `creator` takes precedence. Otherwise PACT
+uses the projected schema owner, resolving `pg_database_owner` to the
+projected database owner. The creator must already exist for OID binding.
+Tables, sequences and routines are supported. Functions and procedures
+share one native category. Global defaults remain outside this scope.
+Within each tracked category, undeclared non-owner default grants and grant
+options are removed, including grants to PUBLIC. Removing a rule while
+retaining the database releases both parts after reconciling all sources.
+
+Exact object permissions replace default-derived rights for that object
+and grantee. Exactness is evaluated per path. For example, a sibling
+`sequence: "*"` does not turn an exact table into a wildcard. Wildcards add grants. Explicit grants from other sources
+survive the override. Denies are subtracted last. **An exception is not
+enforced at creation.** A recreated table can receive UPDATE until a
+full reconciliation removes it. With periodic checks disabled this can
+last indefinitely. Use separate schemas or creator roles when temporary
+access is unacceptable. Preview warns about potential exceptions.
+
+Database checkpoint version 2 records schema and creator OIDs for each
+category. Old v1 pilot checkpoints fail closed. On creator change, the
+previous accepted category and the new one reconcile in the same database
+transaction. Missing or reused names block writes. Verify the binding before retrying.
+
+#### Last database reference in v14
+
+Removing the last reference to an accepted database, including a move to
+another database, reconciles the old database against an empty policy.
+Preview shows the planned SQL and warns about release. This revokes all
+managed direct non-owner ACLs, including manual and PUBLIC grants, and
+clears tracked schema default privileges. Roles, memberships, owners and
+untracked defaults remain. This alone cannot guarantee an account has no
+effective access. A remaining declaration still contributes its grants.
+
+Only a verified commit allows the engine to release the database checkpoint.
+Failures retain it for retry, including after a lost commit response or
+restart. Adoption before the first SQL write authorizes database-wide cleanup.
+An explicit empty database declaration remains managed until it too is
+removed. Supply a complete source snapshot even on deletion.
+
+The JDBC path still reads the complete authoritative catalog. Within each
+catalog snapshot, exact selectors look up candidates by object type and leaf
+name. Patterns scan candidates of their own type. Both paths check parent
+selectors, routine signatures and owner filters. A revoke plan checks schema
+USAGE once per grantor and schema. Every nonempty revoke or grant phase
+reloads the ACL to observe native cascades and verify the outcome. An empty
+phase reuses the preceding read within the same transaction.
+
+See [startup and migration](../docs/run-14.ru.md) for the required store
+configuration. Use a single writer per physical PostgreSQL cluster.
 
 ## Configuration and scope
 
@@ -40,14 +170,10 @@ overlapping physical database scopes it observes in the same process, and the
 JDBC writer uses a transaction advisory lock to coordinate writes. Operators
 must prevent overlapping ownership of policies by independent controllers.
 
-Keep a current database reference with an empty ACL policy to revoke all
-managed direct grants. Removing the last reference releases the database with
-its existing ACLs and owners. Moving a final reference from A to B releases A
-and reconciles B when its dependencies are available. A current reference to a
-missing database blocks preparation. PostgreSQL creates and drops databases
-and objects through ordinary infrastructure operations. Native default ACLs
-remain under administrator control. PACT reconciles the direct grants those
-defaults materialize on newly created objects at the next successful pass.
+An explicit empty policy revokes managed direct grants. Removing the last
+reference also triggers cleanup through the checkpoint. Owners and roles
+remain. A missing or replaced database blocks release of its binding.
+
 
 This Kubernetes declaration keeps `appdb` in scope with no desired ACLs of
 its own. Other current resources referencing `appdb` still contribute grants.
@@ -148,29 +274,11 @@ executes with the privileges of its assigned owner.
 
 ## Reconciliation and upgrades
 
-Preparation resolves current role, database and object references through
-read-only catalogs. The admin connection looks up requested database names
-in one catalog query. Each target connection verifies its physical cluster
-and database and checks all required rule roles in one query per check.
-Apply rechecks the catalog, ensures explicit identities,
-and changes owners before reconciling ACLs against the resulting owners. Owner
-changes and ACLs commit together for each database. Identity writes and
-database transactions have separate commit boundaries. When fresh read-only
-checks show that every database already matches and identity reconciliation
-makes no changes, one source verification covers the batch without opening
-database write transactions. Recovery passes still use per-database
-reconciliation. Compensation reapplies previous agreed rules in currently
-confirmed databases that reached synchronization or passed the batch check.
-A first ownership assignment, role creation, and password rotation
-can survive compensation. A failed transition does not advance the agreed
-snapshot. Startup starts from current declarations and applies them again.
-A positive Kubernetes reconciliation interval also reloads the current source
-and repairs catalog or ACL drift without a DataAccess edit.
-
-The PostgreSQL upgrade path is exercised by the isolated recreate-live
-rehearsal documented in [INTEGRATION_TESTS.md](../INTEGRATION_TESTS.md). The
-rehearsal checks CR and status handling, restoration of the agreed declarations,
-and the resulting database policy. The plugin does not implement `rowPolicy`.
+Every pass verifies physical bindings and reads live grants. Each database
+transaction applies ownership before the ACL and verifies mutations before
+commit. Independent units can succeed when a sibling fails. The next pass
+reconciles the latest declarations. Back up the checkpoint database before
+upgrading. The plugin does not implement `rowPolicy`.
 
 ## Identity reconciliation
 
@@ -372,7 +480,7 @@ ACL collection of that database into scope, including the wrapper and server.
 Keep the developer's `CONNECT` and wrapper `USAGE` in the active policy as long
 as they are needed. Removing only the server rule while other references remain
 revokes undeclared direct server grants. Removing the last local database
-reference releases it with its current grants. Existing dblink sessions can
+reference revokes managed grants before release. Existing dblink sessions can
 remain open after revocation, so verify with a new session.
 
 PACT leaves existing server ownership, server options, and user mappings in
@@ -463,25 +571,22 @@ Preparation checks role references and the resulting membership graph without
 writes. If a revoked `ADMIN` grant has dependent grants outside the planned
 revocations, validation fails. Revokes also use `RESTRICT` at execution. The cluster
 membership and identity writes share a JDBC transaction; database ACL changes
-run separately. Compensation reapplies previous explicit memberships for the
-identities whose membership writes were attempted. A first change can survive
-compensation when no prior membership list was declared. Use one writer for
+run separately. Successful cluster changes remain in place after database
+failures. The next pass uses current explicit memberships. Use one writer for
 overlapping membership scopes on the same PostgreSQL cluster.
 
 ## Read-only SQL preview
 
-The read-only PostgreSQL preview uses the same ordered ownership and ACL
-commands as reconciliation where the catalog provides a complete projection.
-SQL reflects the current database snapshot and requires the configured
-superuser and a transaction per database. The report includes actual direct
-ACL entries with grantor and grant option, materialized desired grants, and
-current and desired owners. It reports released databases without connecting
-to them. An incomplete report suppresses SQL across the whole preview.
-Identity creation, password rotation, role membership changes, and ACL effects
-whose native cascade or lookup behavior cannot be projected are reported as
-incomplete. Existing roles and memberships with no planned change allow a
-complete report. For a Secret-backed role, the preview requires a matching
-applied Secret reference and resource version to rule out rotation.
+The cluster unit reports role creation, possible password rotation and
+membership changes once per pass. It compares the Secret reference and version
+with the confirmed checkpoint. Database units receive the names of roles to
+ensure and check their own physical scope in a read-only transaction.
+
+The database preview shows SQL in planned order, including cleanup. Warnings
+appear as SQL comments. For uncertain ownership or cascade effects the plugin
+comments out the projected statements too. A change to another unit does not
+hide these details. Treat this text as an observation only. Apply reads the
+catalog again and may recompute grants after ownership changes and revocations.
 
 ## Testing
 

@@ -16,6 +16,12 @@ public final class PactConfigValidator
 
         validateStateProvider(config);
         validateBackends(config);
+        var store = config.stateStore();
+        if (store == null || isBlank(store.installationId()) || isBlank(store.username())
+                || isBlank(store.password()) || isBlank(store.jdbcUrl())
+                || !store.jdbcUrl().startsWith("jdbc:postgresql://")) {
+            throw new PactConfigException("stateStore requires installationId, PostgreSQL jdbcUrl, username and password");
+        }
     }
 
     private void validateStateProvider(

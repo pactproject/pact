@@ -34,7 +34,7 @@ jobs:
           docker compose -p pact-es-923 -f integration/compose.elasticsearch.yaml up -d --wait --wait-timeout 240
           mkdir -p target
           docker cp pact-es-923-elasticsearch-certificates-1:/certificates/ca/ca.crt target/pact-es-ca.crt
-      - name: Live privileges, accounts, compensation and private CA
+      - name: Live privileges, accounts, recovery and private CA
         run: mvn -B -pl pact-elasticsearch -am -Dtest=ElasticsearchLiveIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false -Dpact.integration=true test
       - name: Helm lint and render
         run: |

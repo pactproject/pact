@@ -1,7 +1,8 @@
 package io.github.pactproject.grafana;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.core.PactCore;
 import io.github.pactproject.filesystem.FileSystemStateProvider;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
 import io.github.pactproject.grafana.model.*;
@@ -26,7 +27,7 @@ class GrafanaProviderTest {
                       permissions: [View]
                 """);
         var client = fixture();
-        try (var core = new PactCore(List.of(new GrafanaBackend("dashboards-east", client)))) {
+        try (var core = new UnitSession(new GrafanaUnits("dashboards-east", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), client))) {
             var provider = new FileSystemStateProvider(file);
             core.apply(provider.load());
             assertEquals(List.of(GrafanaPermission.user(10, 1)), client.acls.get(dashboard()));
@@ -43,7 +44,7 @@ class GrafanaProviderTest {
         Map<String, Object> second = Map.of("resources", List.of(Map.of("dashboards-east", Map.of("dashboardUid", "cpu"),
                 "access", List.of(Map.of("users", List.of("alice"), "permissions", List.of("Edit"))))));
         var client = fixture();
-        try (var core = new PactCore(List.of(new GrafanaBackend("dashboards-east", client)))) {
+        try (var core = new UnitSession(new GrafanaUnits("dashboards-east", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), client))) {
             core.apply(compiler.compile(List.of(first, second)));
             assertEquals(List.of(GrafanaPermission.user(10, 2)), client.acls.get(dashboard()));
             core.apply(compiler.compile(List.of(first)));

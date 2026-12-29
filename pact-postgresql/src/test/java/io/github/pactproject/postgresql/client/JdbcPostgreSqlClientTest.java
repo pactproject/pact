@@ -1,6 +1,7 @@
 package io.github.pactproject.postgresql.client;
 
 import io.github.pactproject.api.Identity;
+import io.github.pactproject.postgresql.policy.AclPolicy;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.Ownership;
@@ -22,6 +23,31 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class JdbcPostgreSqlClientTest {
+    @Test
+    void schemaUsageLookupIsSharedOnlyWithinOneRevokePlan() throws Exception {
+        var actions = new java.util.ArrayList<AclPolicy.Revocation>();
+        for (String schema : List.of("one", "two")) {
+            for (String grantor : List.of("alice", "bob")) {
+                for (String table : List.of("x", "y")) {
+                    var grant = new Grant(new GrantTarget("db", schema, table, null), "reader", Privilege.SELECT);
+                    actions.add(new AclPolicy.Revocation(new AclGrant(grant, grantor, false, true, false), false));
+                }
+            }
+        }
+        var lookups = new java.util.ArrayList<Grant>();
+        var sql = JdbcPostgreSqlClient.revokeCommands(actions, usage -> {
+            lookups.add(usage);
+            return usage.role().equals("alice");
+        });
+        assertEquals(4, lookups.size());
+        assertEquals(4, Set.copyOf(lookups).size());
+        assertEquals(4, sql.stream().filter(s -> s.startsWith("GRANT USAGE")).count());
+        assertEquals(4, sql.stream().filter(s -> s.startsWith("REVOKE USAGE")).count());
+        assertThrows(java.sql.SQLException.class, () -> JdbcPostgreSqlClient.revokeCommands(actions, usage -> {
+            throw new java.sql.SQLException("catalog unavailable");
+        }));
+    }
+
     @Test
     void policyPreviewCanRuleOutPasswordRotationOnlyWithAKnownMatchingAppliedVersion() {
         var unresolved = new Identity("db", "member", true, "source", null, null);
@@ -70,15 +96,15 @@ class JdbcPostgreSqlClientTest {
 
         assertEquals(List.of(), exact.statements());
         assertEquals(null, exact.incompleteReason());
-        assertTrue(JdbcPolicySql.aclMatches(Set.of(desired),
-                Set.of(new AclGrant(desired, "owner", false, true, false))));
-        assertFalse(JdbcPolicySql.aclMatches(Set.of(desired), Set.of()));
+        assertTrue(AclPolicy.compare(Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", false, true, false))).matches());
+        assertFalse(AclPolicy.compare(Set.of(desired), Set.of()).matches());
 
         var extraGrantOption = JdbcPolicySql.planAcl(null, Set.of(desired),
                 Set.of(new AclGrant(desired, "owner", true, true, false)), Map.of(), List.of());
         assertFalse(extraGrantOption.statements().isEmpty());
-        assertFalse(JdbcPolicySql.aclMatches(Set.of(desired),
-                Set.of(new AclGrant(desired, "owner", true, true, false))));
+        assertFalse(AclPolicy.compare(Set.of(desired),
+                Set.of(new AclGrant(desired, "owner", true, true, false))).matches());
         assertEquals(List.of("SET LOCAL search_path TO pg_catalog",
                 "SET LOCAL ROLE \"owner\"",
                 "REVOKE GRANT OPTION FOR CONNECT ON DATABASE \"analytics\" FROM \"reader\" CASCADE",
@@ -100,7 +126,7 @@ class JdbcPostgreSqlClientTest {
                 new AclGrant(new Grant(anotherTable, "other_owner", Privilege.SELECT), "other_owner", false, true, true));
 
         assertEquals(Set.of(tableSelect, columnUpdate, otherOwner),
-                JdbcPostgreSqlClient.authoritativeGrants(actual, Set.of(tableSelect, columnUpdate, otherOwner)));
+                AclPolicy.authoritativeGrants(actual, Set.of(tableSelect, columnUpdate, otherOwner)));
     }
 
     @Test
@@ -114,12 +140,12 @@ class JdbcPostgreSqlClientTest {
 
         assertNotNull(plan.incompleteReason());
         assertEquals(List.of(), plan.statements());
-        assertFalse(JdbcPolicySql.aclMatches(Set.of(parent),
+        assertFalse(AclPolicy.compare(Set.of(parent),
                 Set.of(new AclGrant(parent, "owner", false, true, false),
-                        new AclGrant(downstream, "reader", false, false, false))));
-        assertFalse(JdbcPolicySql.aclMatches(Set.of(downstream),
+                        new AclGrant(downstream, "reader", false, false, false))).matches());
+        assertFalse(AclPolicy.compare(Set.of(downstream),
                 Set.of(new AclGrant(parent, "owner", true, true, false),
-                        new AclGrant(downstream, "reader", false, false, false))));
+                        new AclGrant(downstream, "reader", false, false, false))).matches());
     }
 
     @Test

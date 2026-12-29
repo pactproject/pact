@@ -13,6 +13,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class KubernetesConfigTest
 {
     @Test
+    void healthPortIsOptInAndValidated() {
+        assertEquals(0, KubernetesConfig.from(Map.of()).healthPort());
+        assertEquals(8081, KubernetesConfig.from(Map.of("health-port", "8081")).healthPort());
+        for (String value : List.of("-1", "65536", "abc")) {
+            assertThrows(IllegalArgumentException.class, () -> KubernetesConfig.from(Map.of("health-port", value)));
+        }
+    }
+
+    @Test
     void parsesPeriodicBackendIdsAndDistinguishesOmittedFromEmpty()
     {
         assertEquals(Optional.empty(), KubernetesConfig.from(Map.of()).reconciliationBackends());
@@ -36,6 +45,13 @@ class KubernetesConfigTest
             assertThrows(IllegalArgumentException.class, () -> KubernetesConfig.from(Map.of("reconciliation-interval-millis", value)));
         }
     }
+    @Test
+    void secretPollingHasItsOwnPositiveInterval() {
+        assertEquals(30000L, KubernetesConfig.from(Map.of()).secretCheckIntervalMillis());
+        assertEquals(250L, KubernetesConfig.from(Map.of("secret-check-interval-millis", "250")).secretCheckIntervalMillis());
+        assertThrows(IllegalArgumentException.class, () -> KubernetesConfig.from(Map.of("secret-check-interval-millis", "0")));
+    }
+
     @Test
     void rejectsRemovedFinalizerSetting()
     {

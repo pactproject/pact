@@ -47,9 +47,8 @@ the corresponding JDBC URL.
 The rehearsal starts the exact published PACT 12 image, a disposable k3s API,
 and two PostgreSQL 18 clusters on a dedicated Docker network without publishing
 ports. PACT 12 applies the six original DataAccess resources and writes the
-successful status snapshots. The runner stops that controller, updates only
-the current specs to vNext selectors, and starts the vNext JVM against the
-same API and databases.
+successful status snapshots. The runner stops that controller, initializes a
+separate checkpoint database and starts PACT 14 against the same API and data.
 
 ```powershell
 docker build -t pact:postgresql-upgrade-vnext .
@@ -60,17 +59,11 @@ Choose a unique project name and a new evidence directory for each run. The
 runner removes its containers and network on exit. Docker must support
 privileged Linux containers for the isolated k3s instance.
 
-The expected result is a blocked migration. Five legacy snapshots contain
-`defaultPrivileges` and report `Error` pending an approved ACL migration baseline.
-Both backends defer startup apply. The sixth resource, which has no unsupported
-default rule, retains its PACT 12 `lastAppliedSpec` but reports `Pending` with a
-blocking reason because both of its configured backends are deferred. It returns
-to `Ready` only after a successful reconciliation. The runner verifies unchanged
-UIDs and applied snapshots, observed-generation reporting, identical recorded
-ACLs, owners and `pg_default_acl`, and the same password logins and effective
-privileges. The evidence directory contains runtime versions, before and after
-Kubernetes records, PostgreSQL catalog results, access probes, and controller
-logs.
+The default run keeps the six UIDs and specs, including five declarations
+with `defaultPrivileges`. It checks historical snapshot preservation, removal
+of old finalizers and phase fields, two cluster and five database checkpoints,
+password logins, effective access, owners, native defaults and PUBLIC revocations.
+The evidence directory includes controller logs and before/after catalogs.
 
 To rehearse a migration that replaces the resources and starts with empty
 controller history, build vNext from the current source and run:
@@ -85,7 +78,7 @@ with their PACT 12 finalizers still present. It removes only the PACT finalizer
 from each verified terminating resource, then waits for all six deletions.
 It creates the entire replacement declaration set before starting vNext,
 verifies fresh UIDs and empty status, and compares database catalogs across the
-writer gap. On startup it checks all six current Ready snapshots, the same
+writer gap. On startup it checks the seven checkpoints, the same
 password logins and requested access, revocation of selected undeclared
 `PUBLIC` grants seeded before the writer gap, and preservation of native
 default ACLs. Finally it stops vNext and verifies deletion completes without
@@ -115,7 +108,7 @@ registered through OIDC. No OIDC login/linking is tested.
 The suite exercises real search pagination with page size one, names and UIDs,
 filesystem and Kubernetes compilation through core, dashboard read and edit
 enforcement, unrelated-object denial, inherited folder access, empty-state
-revocation, and compensation/retry after an injected client-boundary error
+revocation, and retry after an injected client-boundary error
 following a successful real ACL write. This focused suite does not run the
 other backend or Kubernetes API live environments described below.
 
@@ -130,12 +123,11 @@ resources:
 - A dedicated Kubernetes namespace and a separate `DataAccess` CRD with no
   non-test objects in any namespace, because the provider watches that CRD
   cluster-wide. The CRD must preserve unknown fields in `spec.resources` and
-  in `status.lastAppliedSpec`.
+  in `status.errors`.
 - Dedicated Ranger services for HDFS, Ozone, Trino, and Kafka. The integration
-  tests opt into `managed-only: true`, snapshot and restore policies labelled
-  `managed`, and leave other policies untouched. By default, PACT treats every
-  policy in the configured Ranger service as desired-state scope and may
-  delete or update policies without that label. The tests create or reuse the
+  tests reconcile all policies, including any defaults, and leave the services
+  empty. Outside disposable Compose fixtures, start with empty services.
+  The tests create or reuse the
   configured test user; that Ranger user is retained after the test. No Ozone,
   Trino, or Kafka application is required: tests validate Ranger policy
   creation against the live ServiceDefs and policy API.
@@ -148,15 +140,13 @@ resources:
 - A disposable PostgreSQL 18 cluster and a superuser login. The PostgreSQL
   live test creates a uniquely named temporary database and role, applies
   grants to those objects, and drops both afterward.
-  The cross-database recovery scenario creates two temporary databases and
-  injects failure at the client boundary after a real JDBC commit, then checks
-  restoration of the previous declaration and successful retry.
+  Recovery cases exercise retries using the current declaration.
   Role membership cases in `PostgreSqlLiveIntegrationTest` verify direct grants
   across grantors, allowlist boundaries, actual inheritance and `SET` behavior,
-  read-only validation and compensation on PostgreSQL 16 or later.
+  and validation on PostgreSQL 16 or later.
   `PostgreSqlOwnershipLiveIntegrationTest` also verifies explicit owners through
   both provider formats, dependent sequences, native DDL/SECURITY DEFINER,
-  selectors against final owners, cross-database compensation, retained first
+  selectors against final owners, independent database outcomes, retained first
   assignments and startup reconciliation on PostgreSQL 18. It uses the same
   disposable PostgreSQL environment variables and is included in the backend runner.
   `PostgreSqlRandomizedAclLiveIntegrationTest` uses that same environment for
@@ -165,8 +155,8 @@ resources:
 - A disposable Elasticsearch 9.2.3 cluster with Security API administration
   credentials. Live tests create unique native users, custom roles and indices
   with test documents. They verify actual read/write and cluster authorization,
-  both reconciliation modes, existing/built-in role assignments, account
-  passwords, validation before writes and partial-failure compensation. Cleanup
+  exact role reconciliation, existing/built-in role assignments, account
+  passwords, validation before writes and retry after partial failure. Cleanup
   removes only their uniquely generated users, roles and indices.
   `docker compose down -v` removes the dedicated local Elasticsearch data
   volume.
@@ -176,7 +166,7 @@ resources:
   live runner includes `GrafanaLiveIntegrationTest`. The standalone command
   above is useful when the other backend services are not needed.
 
-The Ranger test compensates through its previous declared managed-policy states; the
+Ranger tests own every policy in each dedicated service. The
 Artifact Keeper test returns its dedicated instance to the initially empty
 permission state. Its service-account integration test retains the generated
 account because Artifact Keeper does not expose user deletion through this
@@ -319,9 +309,9 @@ two assigned repositories while denying an unrelated project's content;
 revocation denies subsequent downloads. A separate 1.11.1 characterization test
 confirms that an artifact-only grant does not pass the repository download gate.
 It must not be interpreted as successful per-artifact authorization.
-The rollback scenario forwards real HTTP calls and injects one 503 only after a
-successful permission deletion. It checks that `PactCore` recreates the original
-grant including CIDRs and can retry the desired transition afterward.
+The lost-response scenario forwards real HTTP calls and injects one 503
+after a successful permission deletion. A new reconciliation reads the
+remaining permissions and converges on the current declaration.
 
 The repository selector enforcement case starts with an empty wildcard match,
 creates a private matching repository, and verifies that a forced pass discovers
@@ -331,9 +321,8 @@ repository stays denied, and removing the final selector revokes the grant and
 blocks downloads.
 
 The recreation enforcement case deletes a private repository and recreates it
-with the same key and a new ID. Downloads must be denied before repair; an equal
-declaration remains skipped after successful startup. A new core restores the
-declaration and performs startup repair, then verifies name/ID equivalence and
+with the same key and a new ID. Downloads must be denied before repair.
+A pass with unchanged input repairs access and checks name/ID equivalence and
 revocation. Fake-client tests separately force orphan/duplicate rows independent
 of native cascade deletion.
 
@@ -380,15 +369,16 @@ test admin password before creating fixtures.
 
 The bootstrap creates the dedicated Ranger HDFS service and Artifact Keeper
 test user/repositories. Ranger's test image also provides Ozone, Trino, and
-Kafka service definitions; bootstrap explicitly ensures their `dev_ozone`,
-`dev_trino` and `dev_kafka` test services, including on fresh databases.
+Kafka service definitions; bootstrap explicitly ensures their `pact-it-ozone`,
+`pact-it-trino` and `pact-it-kafka` test services, including on fresh databases.
 If Ranger concurrently creates a demo service during bootstrap, a duplicate
 response is accepted only after an exact read confirms the expected service
 type; the bootstrap does not retry the write or ignore lookup failures.
-PACT writes only `managed` policies to them during these
-tests. No corresponding backend applications are started. The bootstrap
-rejects an Artifact Keeper instance with existing permissions. The tests
-restore their managed state; if a failed test leaves data behind, reset the
+Compose sets `PACT_IT_RANGER_DISPOSABLE=true` for the Maven tests. Only the
+four exact default `pact-it-<type>` fixture names may start with existing policies, including
+policies created automatically by Ranger. No corresponding backend applications
+are started. The bootstrap rejects an Artifact Keeper instance with existing
+permissions. If a failed test leaves data behind, reset the
 disposable local stack with:
 
 ```powershell
@@ -408,17 +398,11 @@ docker compose --env-file .\integration\.env -f .\integration\compose.yaml `
 ```
 
 The end-to-end command applies desired and empty state through the same
-`PactApplication` instance, retaining the core's previous state. For PostgreSQL
-it first keeps the database referenced while changing its declared privilege
-set to empty and verifies that the direct ACL is revoked. It then reapplies the
-grant, removes the final database reference, and verifies that the ACL remains:
-removing the reference releases that database from vNext scope without writing
-to it. The fixture explicitly removes that retained grant and role afterward.
-The command fails if apply or cleanup fails, or if Artifact Keeper permissions,
-managed Ranger policies, or the PostgreSQL in-scope revoke/release assertions
-are wrong. Two independent one-shot processes cannot test this transition
-because the filesystem provider does not persist applied state across process
-restarts.
+`PactApplication` instance with persistent checkpoints in pact_checkpoints. Use a fresh Compose
+volume so PostgreSQL initializes the checkpoint schema. The test verifies
+direct ACL revocation both for an empty privilege set in a referenced database
+and after reapplying CONNECT and removing the final database reference.
+It also checks cleanup of Artifact Keeper permissions and all Ranger service policies.
 The Elasticsearch fixture creates a unique native user and two indices outside
 the declaration. It verifies denial before apply, read-only access in the
 declared index, denied access in the other index, a declarative update allowing
@@ -453,17 +437,14 @@ The fixture uses arbitrary backend ID `packages`, mixed human and `svc-*`
 subjects, named repositories/projects/groups, a qualified artifact path, and
 flat `allowed_cidrs`. It checks persisted status, exact target/principal UUIDs,
 wire restrictions, an API update, and revocation of all grants after deletion.
-The second scenario stops the first controller JVM, starts a new JVM, verifies
-restoration of all five accesses from `status.lastAppliedSpec` without changing
-physical permission IDs, then deletes the resource and verifies real cleanup.
-This is provider persistence; filesystem applied state remains process-local.
+The second scenario restarts the controller JVM with the current source,
+checks that all five accesses retain their physical permission IDs and
+then deletes the resource to verify cleanup.
 
 Periodic reconciliation cases enable a short fixture-only interval and replace
 the AK repository while two unchanged DataAccess resources request identical
 grants. They verify repair to new native IDs without a spec/generation/UID or
-process change. The generic Kubernetes lifecycle also
-checks that a native status JSON Patch carrying a stale resourceVersion gets
-409 and preserves the successful snapshot.
+process change.
 
 The project-selector scenario submits a `type: project` wildcard through
 DataAccess YAML with the arbitrary backend ID `packages`. It starts with no
@@ -474,11 +455,9 @@ content inheritance is covered separately by
 `ArtifactKeeperEnforcementLiveIntegrationTest`.
 
 Lifecycle cases also recreate the repository key with a new native ID, delete
-the DataAccess and recreate the same Kubernetes name with a new UID. A startup
-case seeds a legacy PACT finalizer so the resource and applied snapshot remain
-available while the controller is stopped. An overlapping-declarations case
-verifies that replacing one identical declaration leaves the aggregate equal
-and skips repair until startup reconciliation. Cleanup assertions wait for a
+the DataAccess and recreate the same Kubernetes name with a new UID.
+An overlapping-declarations case checks that a second declaration keeps
+access when the first disappears. Cleanup assertions wait for a
 successful, complete empty permission catalog.
 
 The tests create and remove only their dedicated

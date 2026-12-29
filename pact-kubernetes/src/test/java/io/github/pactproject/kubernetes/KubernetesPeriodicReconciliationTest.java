@@ -4,23 +4,18 @@ import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.SecretBuilder;
 import io.fabric8.kubernetes.client.KubernetesClient;
-import io.fabric8.kubernetes.client.dsl.base.PatchContext;
-import io.fabric8.kubernetes.client.dsl.base.PatchType;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
-import io.github.pactproject.api.Backend;
-import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.Resource;
-import io.github.pactproject.api.StateReconciler;
-import io.github.pactproject.api.WriteScopeVerifier;
-import io.github.pactproject.api.exception.BackendDependencyException;
+import io.github.pactproject.api.UnitStateProvider;
 import io.github.pactproject.api.exception.BackendException;
-import io.github.pactproject.api.exception.StateReconciliationException;
-import io.github.pactproject.api.exception.StateProviderException;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.CoreException;
+import io.github.pactproject.core.UnitEngine;
+import io.github.pactproject.core.InMemoryUnitStore;
+import io.github.pactproject.spi.Declaration;
+import io.github.pactproject.spi.UnitContext;
+import io.github.pactproject.spi.Reconciliation;
+import io.github.pactproject.spi.SimpleUnit;
 import io.github.pactproject.kubernetes.config.KubernetesConfig;
 import org.junit.jupiter.api.Test;
 
@@ -31,9 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
@@ -47,400 +39,285 @@ class KubernetesPeriodicReconciliationTest {
     KubernetesClient client;
     KubernetesMockServer server;
 
-    @Test
-    void selectedTimerRepairsOnlySpecifiedDriftAndAppliesUnselectedSecretChanges() throws Exception {
-        var secret = client.secrets().inNamespace("default").resource(new SecretBuilder()
-                .withNewMetadata().withName("credentials").withNamespace("default").endMetadata()
-                .withData(Map.of("password", encode("first-password"))).build()).create();
-        create("access", spec("alice", "read"));
-        create("identity", Map.of("resources", List.of(), "identities", List.of(Map.of("backend", "accounts", "name", "alice",
-                "passwordSecretRef", Map.of("name", "credentials", "key", "password")))));
-        var registry = new RecordingBackend("registry");
-        var accounts = new RecordingBackend("accounts");
-        var unused = new RecordingBackend("unused");
-        try (var core = new PactCore(List.of(registry, accounts, unused));
-                var provider = new KubernetesStateProvider(client, KubernetesConfig.from(Map.of(
-                        "reconciliation-interval-millis", "100", "reconciliation-backends", "registry,unused")))) {
-            provider.start(new StateReconciler() {
-                public Set<String> configuredBackendIds() { return core.configuredBackendIds(); }
-
-                public void restoreAppliedState(PactState state) throws StateReconciliationException {
-                    try {
-                        core.restoreAppliedState(state);
-                    } catch (CoreException e) {
-                        throw new StateReconciliationException("Restore failed", e);
-                    }
-                }
-
-                public void apply(PactState state) throws StateReconciliationException {
-                    reconcile(state, Set.of(), Set.of(), () -> {});
-                }
-
-                public void reconcile(PactState state, Set<String> deferred, Set<String> forced,
-                        WriteScopeVerifier verifier) throws StateReconciliationException {
-                    try {
-                        core.reconcile(state, deferred, forced, verifier);
-                    } catch (CoreException e) {
-                        throw new StateReconciliationException("Reconciliation failed", e, e.backendId());
-                    }
+    private static final class Units implements io.github.pactproject.spi.Backend<PactState> {
+        private final String id;
+        final List<List<String>> applied = new CopyOnWriteArrayList<>();
+        volatile boolean fail;
+        volatile String invalidOrigin;
+        volatile Runnable beforeWrite = () -> {};
+        final AtomicInteger removals = new AtomicInteger();
+        final List<String> passwordVersions = new CopyOnWriteArrayList<>();
+        Units(String id) { this.id = id; }
+        public String id() { return id; }
+        public String type() { return "test"; }
+        public String scopeId() { return id; }
+        public void reconcile(List<Declaration<PactState>> inputs, Reconciliation registration)
+                throws io.github.pactproject.spi.BackendException {
+            if (inputs.isEmpty() && registration.previousUnits().isEmpty()) return;
+            if (invalidOrigin != null) {
+                throw io.github.pactproject.spi.BackendException.invalid(invalidOrigin, "Invalid role");
+            }
+            var input = inputs.stream().map(d -> d.value().withoutSecrets()).toList();
+            registration.unit("all", new SimpleUnit() {
+                public boolean removing() { return input.isEmpty(); }
+                public String preview() { return ""; }
+                public void synchronize(UnitContext<Presence> context) throws io.github.pactproject.spi.BackendException {
+                    context.begin(new Presence());
+                    beforeWrite.run();
+                    if (removing()) removals.incrementAndGet();
+                    input.stream().flatMap(state -> state.identities().stream()).map(identity -> identity.passwordVersion())
+                            .filter(java.util.Objects::nonNull).forEach(passwordVersions::add);
+                    if (fail) throw new io.github.pactproject.spi.BackendException("hidden details");
+                    applied.add(inputs.stream().map(Declaration::origin).sorted().toList());
                 }
             });
-            await(() -> registry.applied.size() >= 3);
-            assertEquals(1, accounts.applied.size());
-            assertTrue(unused.applied.isEmpty());
-
-            secret.setData(Map.of("password", encode("rotated-password")));
-            var replacement = client.secrets().inNamespace("default").resource(secret).update();
-            await(() -> accounts.applied.size() == 2);
-            assertEquals(replacement.getMetadata().getResourceVersion(),
-                    accounts.applied.getLast().identities().iterator().next().passwordVersion());
-
-            delete("access");
-            await(() -> registry.applied.getLast().equals(PactState.empty()));
-            assertEquals(2, accounts.applied.size());
-            assertTrue(unused.applied.isEmpty());
         }
     }
 
-    @Test
-    void unknownTimerBackendFailsBeforeStartupEvenWithTimerDisabled() throws Exception {
-        var recorder = new Recorder();
+    @Test void informerSupersedesSnapshotWithoutPublishingStaleStatus() throws Exception {
+        create("first", spec("alice", "read"));
+        var passes = new AtomicInteger();
+        var source = new UnitStateProvider.Reconciler() {
+            public Set<String> backendIds() { return Set.of("registry"); }
+            public Set<String> resourceScopeBackends() { return Set.of(); }
+            public UnitStateProvider.Report reconcile(UnitStateProvider.Snapshot state,
+                                                     UnitStateProvider.SnapshotCheck snapshot) {
+                var inputs = state.declarations().get("registry");
+                if (passes.incrementAndGet() == 1) {
+                    assertEquals(1, inputs.size());
+                    create("second", spec("bob", "read"));
+                    // Hold an accepted unit until the informer reports the new declaration.
+                    try {
+                        await(() -> {
+                            try {
+                                snapshot.check();
+                                return false;
+                            } catch (UnitStateProvider.Superseded expected) {
+                                return true;
+                            } catch (io.github.pactproject.spi.BackendException unexpected) {
+                                throw new AssertionError(unexpected);
+                            }
+                        });
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(interrupted);
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                } else if (passes.get() == 2) {
+                    assertEquals(2, inputs.size());
+                    assertTrue(status("first").isEmpty(), "Obsolete pass must not publish diagnostics");
+                    return new UnitStateProvider.Report(Set.of(), List.of());
+                }
+                return new UnitStateProvider.Report(Set.of("registry"), List.of(
+                        new UnitStateProvider.Diagnostic("default/first", "registry", "obsolete")));
+            }
+        };
+        try (var provider = new KubernetesStateProvider(client,
+                KubernetesConfig.from(Map.of("informer-resync-millis", "60000")))) {
+            provider.startUnits(source);
+            await(() -> passes.get() >= 2);
+            assertTrue(status("first").isEmpty());
+            assertTrue(status("second").isEmpty());
+        }
+    }
+
+    @Test void probesStayLiveDuringStartupAndBackendFailures() throws Exception {
+        int port;
+        try (var socket = new java.net.ServerSocket(0)) { port = socket.getLocalPort(); }
+        create("first", spec("alice", "read"));
+        var backend = new Units("registry");
+        backend.fail = true;
+        var config = KubernetesConfig.from(Map.of("health-port", Integer.toString(port)));
+        try (var http = java.net.http.HttpClient.newHttpClient();
+             var provider = new KubernetesStateProvider(client, config)) {
+            var attempts = new AtomicInteger();
+            backend.beforeWrite = () -> {
+                attempts.incrementAndGet();
+                assertEquals(200, probe(http, port, "/startup"));
+                assertEquals(200, probe(http, port, "/live"));
+                assertEquals(503, probe(http, port, "/ready"));
+            };
+            provider.startUnits(new UnitEngine("dev", new InMemoryUnitStore(), List.of(backend), Set.of()));
+            backend.beforeWrite = () -> {};
+            assertEquals(1, attempts.get());
+            assertTrue(backend.applied.isEmpty());
+            assertTrue(status("first").isEmpty(), "An unattributed failure belongs in the backend log");
+            assertEquals(200, probe(http, port, "/ready"));
+            assertEquals(200, probe(http, port, "/live"));
+            assertEquals(404, probe(http, port, "/live/details"));
+        }
+        try (var socket = new java.net.ServerSocket(port)) { assertTrue(socket.isBound()); }
+    }
+
+    private static int probe(java.net.http.HttpClient http, int port, String path) {
+        var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(3)).build();
+        try {
+            return http.send(request, java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode();
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    @Test void unitEventsReadAllOriginsAndCleanUpOnlyAfterFinalDeletion() throws Exception {
+        create("first", spec("alice", "read"));
+        create("second", spec("bob", "read"));
+        var registry = new Units("registry");
+        var store = new InMemoryUnitStore();
+        try (var provider = new KubernetesStateProvider(client)) {
+            provider.startUnits(new UnitEngine("dev", store, List.of(registry), Set.of()));
+            assertEquals(List.of(List.of("default/first", "default/second")), registry.applied);
+            assertTrue(status("first").isEmpty());
+            delete("first");
+            await(() -> registry.applied.contains(List.of("default/second")));
+            create("bad", Map.of("resources", "invalid"));
+            await(() -> status("bad").containsKey("errors"));
+            assertTrue(status("bad").toString().contains("Reconciliation blocked for all backends"));
+            assertTrue(status("second").isEmpty());
+            delete("second");
+            await(() -> get("second") == null);
+            assertFalse(registry.applied.contains(List.of()));
+            delete("bad");
+            await(() -> store.load("dev", "registry").isEmpty());
+            assertEquals(List.of(), registry.applied.getLast());
+        }
+    }
+
+    @Test void unitDiagnosticsAreScopedRetainedOnOutageAndClearedOnRecovery() throws Exception {
+        create("alice", spec("alice", "read"));
+        create("bob", spec("bob", "read"));
+        var registry = new Units("registry");
+        registry.invalidOrigin = "default/alice";
+        var attempts = new AtomicInteger();
+        registry.beforeWrite = attempts::incrementAndGet;
+        try (var provider = new KubernetesStateProvider(client,
+                KubernetesConfig.from(Map.of("informer-resync-millis", "300")))) {
+            provider.startUnits(new UnitEngine("dev", new InMemoryUnitStore(), List.of(registry), Set.of()));
+            assertEquals(Set.of("errors"), status("alice").keySet());
+            var errors = (List<?>) status("alice").get("errors");
+            assertEquals(1, errors.size());
+            var error = (Map<?, ?>) errors.getFirst();
+            assertEquals("registry", error.get("backend"));
+            assertEquals("Invalid role", error.get("message"));
+            assertEquals(1, ((Number) error.get("observedGeneration")).intValue());
+            assertTrue(status("bob").isEmpty());
+            registry.fail = true;
+            registry.invalidOrigin = null;
+            await(() -> attempts.get() >= 2);
+            assertEquals(errors, status("alice").get("errors"));
+            assertTrue(status("bob").isEmpty());
+            registry.fail = false;
+            await(() -> !registry.applied.isEmpty() && status("alice").isEmpty());
+        }
+    }
+
+    @Test void unitFinalRemovalRetriesWithoutAnotherEventAndIncompleteListsCannotRelease() throws Exception {
+        create("last", spec("alice", "read"));
+        var registry = new Units("registry");
+        var store = new InMemoryUnitStore();
         try (var provider = new KubernetesStateProvider(client, KubernetesConfig.from(Map.of(
-                "reconciliation-backends", "unknown")))) {
-            var failure = assertThrows(StateProviderException.class, () -> provider.start(recorder));
-            assertTrue(failure.getMessage().contains("unknown"));
-            assertTrue(recorder.applied.isEmpty());
+                "informer-resync-millis", "300", "reconciliation-interval-millis", "0")))) {
+            provider.startUnits(new UnitEngine("dev", store, List.of(registry), Set.of()));
+            registry.fail = true;
+            String path = "/apis/com.example.ru/v1/dataaccesses";
+            server.expect().get().withPath(path).andReturn(403, Map.of("kind", "Status", "code", 403,
+                    "message", "forbidden", "status", "Failure")).once();
+            server.expect().get().withPath(path).andReturn(200, Map.of("kind", "DataAccessList",
+                    "apiVersion", "com.example.ru/v1", "metadata", Map.of("continue", "next"), "items", List.of())).once();
+            delete("last");
+            await(() -> registry.removals.get() > 0);
+            assertFalse(store.load("dev", "registry").isEmpty());
+            registry.fail = false;
+            await(() -> store.load("dev", "registry").isEmpty());
+            assertEquals(List.of(), registry.applied.getLast());
         }
     }
 
-    @Test
-    void currentSourceDependencyBlocksNewGenerationsAndRetriesWithoutManifestChanges() throws Exception {
-        String backendId = "analytics";
-        var missingSpec = Map.of("resources", List.of(Map.of(
-                backendId, Map.of("database", "new_db"), "access", List.of())));
-        var healthySpec = Map.of("resources", List.of(Map.of(
-                backendId, Map.of("database", "existing_db", "table", List.of("orders_?", "orders_\\?"), "schema", "app_*"),
-                "access", List.of(Map.of("users", List.of("alice"), "permissions", Map.of("table", List.of()))))));
-        create("dependency", missingSpec);
-        create("healthy", healthySpec);
-
-        var recorder = new Recorder() {
-            @Override
-            public Set<String> currentSourceBackends() {
-                return Set.of(backendId);
-            }
-
-            @Override
-            public Map<String, String> appliedStateFormats() {
-                return Map.of(backendId, "2");
-            }
-
-            @Override
-            public void reconcile(PactState state, Set<String> deferred, boolean force, WriteScopeVerifier verifier)
-                    throws StateReconciliationException {
-                try {
-                    verifier.verify();
-                } catch (BackendException failure) {
-                    throw new StateReconciliationException("Scope check failed", failure, backendId);
-                }
-                super.reconcile(state, deferred, force);
-            }
-        };
-        var dependency = new Resource(backendId, Map.of("database", "new_db"));
-        recorder.failure = new StateReconciliationException("Preparation failed",
-                new BackendDependencyException(dependency, "Database new_db does not exist"), backendId);
-
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> phase("dependency").equals("Error") && phase("healthy").equals("Pending"));
-            assertNull(status("healthy").get("lastAppliedSpec"));
-            assertTrue(status("healthy").get("lastError").toString().contains("blocked"));
-            assertTrue(recorder.applied.isEmpty() && recorder.forced.isEmpty());
-
-            recorder.failure = null;
-            await(() -> phase("dependency").equals("Ready") && phase("healthy").equals("Ready")
-                    && !recorder.forced.isEmpty());
-            PactState applied = recorder.forced.getLast();
-            assertEquals(Set.of(dependency), applied.resourceScopes());
-            assertEquals(Set.of("orders_?", "orders_\\?"), applied.accesses().stream()
-                    .map(access -> access.resource().target().get("table"))
-                    .collect(java.util.stream.Collectors.toSet()));
-            assertEquals(healthySpec, status("healthy").get("lastAppliedSpec"));
-            assertEquals(Map.of(backendId, "2"), status("healthy").get("lastAppliedStateFormats"));
-
-            recorder.failure = new StateReconciliationException("Preparation failed",
-                    new BackendDependencyException(dependency, "Database new_db does not exist"), backendId);
-            await(() -> phase("dependency").equals("Error") && phase("healthy").equals("Pending"));
-            assertEquals(missingSpec, status("dependency").get("lastAppliedSpec"));
-            assertEquals(1, ((Number) status("dependency").get("lastAppliedGeneration")).intValue());
-            assertEquals("Pending", phase("healthy"));
+    @Test void unitBackendFailuresAndMissingSecretsDoNotSuppressHealthyPeers() throws Exception {
+        var shared = Map.of("resources", spec("alice", "read").get("resources"),
+                "identities", List.of(Map.of("backend", "accounts", "name", "alice",
+                        "passwordSecretRef", Map.of("name", "credentials", "key", "password"))));
+        create("mixed", shared);
+        var registry = new Units("registry");
+        var accounts = new Units("accounts");
+        var store = new InMemoryUnitStore();
+        try (var provider = new KubernetesStateProvider(client, KubernetesConfig.from(Map.of(
+                "informer-resync-millis", "150")))) {
+            provider.startUnits(new UnitEngine("dev", store, List.of(accounts, registry), Set.of()));
+            assertEquals(1, registry.applied.size());
+            assertTrue(accounts.applied.isEmpty());
+            assertEquals(Set.of("errors"), status("mixed").keySet());
+            assertTrue(status("mixed").toString().contains("accounts"));
+            accounts.fail = true;
+            client.secrets().inNamespace("default").resource(new SecretBuilder()
+                    .withNewMetadata().withNamespace("default").withName("credentials").endMetadata()
+                    .withData(Map.of("password", encode("private-password"))).build()).create();
+            await(() -> !accounts.passwordVersions.isEmpty());
+            assertTrue(status("mixed").toString().contains("password Secret"));
+            assertFalse(status("mixed").toString().contains("hidden details"));
+            assertFalse(status("mixed").toString().contains("private-password"));
+            accounts.fail = false;
+            await(() -> status("mixed").isEmpty() && !accounts.applied.isEmpty());
+            assertTrue(registry.applied.size() >= 3);
+            assertFalse(status("mixed").containsKey("lastError"));
         }
     }
 
-    @Test
-    void blockedBackendMovesPreviouslyReadyResourceToPendingAndRestoresReadyOnRecovery() throws Exception {
-        String backendId = "analytics";
-        var healthySpec = Map.of("resources", List.of(Map.of(
-                backendId, Map.of("database", "existing_db"), "access", List.of())));
-        var missingSpec = Map.of("resources", List.of(Map.of(
-                backendId, Map.of("database", "new_db"), "access", List.of())));
-        create("healthy", healthySpec);
-        var recorder = new Recorder() {
-            @Override
-            public Set<String> currentSourceBackends() { return Set.of(backendId); }
-
-            @Override
-            public void reconcile(PactState state, Set<String> deferred, boolean force, WriteScopeVerifier verifier)
-                    throws StateReconciliationException {
-                try { verifier.verify(); }
-                catch (BackendException failure) {
-                    throw new StateReconciliationException("Scope check failed", failure, backendId);
-                }
-                super.reconcile(state, deferred, force);
-            }
-        };
-
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> phase("healthy").equals("Ready"));
-            var agreed = status("healthy").get("lastAppliedSpec");
-            assertEquals(1, ((Number) status("healthy").get("observedGeneration")).intValue());
-
-            recorder.failure = new StateReconciliationException("Preparation failed",
-                    new BackendDependencyException(new Resource(backendId, Map.of("database", "new_db")),
-                            "Database new_db does not exist"), backendId);
-            create("dependency", missingSpec);
-            await(() -> phase("dependency").equals("Error") && phase("healthy").equals("Pending"));
-            assertEquals(agreed, status("healthy").get("lastAppliedSpec"));
-            assertEquals(1, ((Number) status("healthy").get("observedGeneration")).intValue());
-            assertTrue(String.valueOf(status("healthy").get("lastError")).contains("blocked"));
-
-            recorder.failure = null;
-            await(() -> phase("dependency").equals("Ready") && phase("healthy").equals("Ready"));
-            assertEquals(healthySpec, status("healthy").get("lastAppliedSpec"));
-            assertNull(status("healthy").get("lastError"));
+    @Test void unitResyncIsIdleButAnEventRechecksEveryParticipatingBackend() throws Exception {
+        create("reader", spec("alice", "read"));
+        create("login", Map.of("resources", List.of(), "identities", List.of(
+                Map.of("backend", "accounts", "name", "alice"))));
+        var registry = new Units("registry");
+        var accounts = new Units("accounts");
+        try (var provider = new KubernetesStateProvider(client,
+                KubernetesConfig.from(Map.of("informer-resync-millis", "150")))) {
+            provider.startUnits(new UnitEngine("dev", new InMemoryUnitStore(), List.of(registry, accounts), Set.of()));
+            Thread.sleep(650);
+            assertEquals(1, registry.applied.size());
+            assertEquals(1, accounts.applied.size());
+            create("writer", spec("bob", "write"));
+            await(() -> registry.applied.size() >= 2 && accounts.applied.size() >= 2);
+            assertEquals(List.of("default/login"), accounts.applied.getLast());
         }
     }
 
-    @Test
-    void periodicallyForcesEqualAggregateAndStopsAfterCloseWhileDefaultStaysDisabled() throws Exception {
-        create("access", spec("alice", "read"));
-        var recorder = new Recorder();
-        try (var provider = provider(0)) {
-            provider.start(recorder);
-            Thread.sleep(300);
-            assertTrue(recorder.forced.isEmpty());
-        }
-        // Providers own their client, so make a new client to the same mock API.
-        client = server.createClient();
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> recorder.forced.size() >= 2);
-            assertEquals(1, recorder.forced.getLast().accesses().size());
-        }
-        int stopped = recorder.forced.size();
-        Thread.sleep(250);
-        assertEquals(stopped, recorder.forced.size(), "Timer must be cancelled before clients close");
-    }
-
-    @Test
-    void periodicReadyStatusSkipsUnchangedRequestsAndChecksUidBeforeRepairing() throws Exception {
-        String path = "/apis/com.example.ru/v1/namespaces/default/dataaccesses/access";
-        create("access", spec("alice", "read"));
-        var passStarted = new Semaphore(0);
-        var proceed = new Semaphore(0);
-        var recorder = new Recorder() {
-            @Override
-            public void reapply(PactState state) throws StateReconciliationException {
-                passStarted.release();
-                try {
-                    if (!proceed.tryAcquire(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked periodic pass");
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new AssertionError(interrupted);
-                }
-                super.reapply(state);
-            }
-        };
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            try {
-                assertTrue(passStarted.tryAcquire(10, TimeUnit.SECONDS));
-                var agreed = get("access");
-                Map<?, ?> agreedStatus = (Map<?, ?>) agreed.getAdditionalProperties().get("status");
-                assertEquals(agreed.getMetadata().getUid(), agreedStatus.get("lastAppliedUID"));
-                assertInstanceOf(Integer.class, agreedStatus.get("observedGeneration"));
-                statusRequests(path);
-
-                proceed.release();
-                assertTrue(passStarted.tryAcquire(10, TimeUnit.SECONDS));
-                assertEquals(List.of(), statusRequests(path));
-
-                client.genericKubernetesResources(CONTEXT).inNamespace("default").withName("access")
-                        .subresource("status").patch(PatchContext.of(PatchType.JSON), """
-                                [{"op":"replace","path":"/status/lastAppliedUID","value":"old-uid"},
-                                 {"op":"add","path":"/status/otherControllerField","value":"keep"}]
-                                """);
-                proceed.release();
-                assertTrue(passStarted.tryAcquire(10, TimeUnit.SECONDS));
-                statusRequests(path);
-
-                // Simulate a same-generation replacement between LIST and the optimistic status GET.
-                var replacement = get("access");
-                replacement.getMetadata().setUid("replacement-uid");
-                server.expect().get().withPath(path).andReturn(200, replacement).once();
-                statusRequests(path);
-                proceed.release();
-                assertTrue(passStarted.tryAcquire(10, TimeUnit.SECONDS));
-                assertEquals(List.of("GET"), statusRequests(path));
-
-                proceed.release();
-                assertTrue(passStarted.tryAcquire(10, TimeUnit.SECONDS));
-                assertEquals(List.of("GET", "GET", "PATCH"), statusRequests(path));
-                assertEquals(agreed.getMetadata().getUid(), status("access").get("lastAppliedUID"));
-                assertEquals("keep", status("access").get("otherControllerField"));
-            } finally {
-                proceed.release();
-            }
+    @Test void unitTimerRechecksUnchangedInputs() throws Exception {
+        create("reader", spec("alice", "read"));
+        var registry = new Units("registry");
+        try (var provider = new KubernetesStateProvider(client,
+                KubernetesConfig.from(Map.of("informer-resync-millis", "60000", "reconciliation-interval-millis", "200")))) {
+            provider.startUnits(new UnitEngine("dev", new InMemoryUnitStore(), List.of(registry), Set.of()));
+            await(() -> registry.applied.size() >= 2);
+            assertEquals(registry.applied.getFirst(), registry.applied.getLast());
         }
     }
 
-    private List<String> statusRequests(String path) throws InterruptedException {
-        var methods = new java.util.ArrayList<String>();
-        io.fabric8.mockwebserver.http.RecordedRequest request;
-        while ((request = server.takeRequest(0, TimeUnit.MILLISECONDS)) != null) {
-            if (request.getPath().equals(path) || request.getPath().equals(path + "/status")) {
-                methods.add(request.getMethod());
-            }
-        }
-        return methods;
-    }
-
-    @Test
-    void failedPassKeepsLastSuccessfulSpecAndRetriesCurrentSourceWithoutAnotherGeneration() throws Exception {
-        create("access", spec("alice", "read"));
-        var recorder = new Recorder();
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> phase("access").equals("Ready"));
-            recorder.failure = new StateReconciliationException("Reference temporarily missing", null);
-            var resource = get("access");
-            resource.setAdditionalProperty("spec", spec("bob", "write"));
-            resource.getMetadata().setGeneration(2L);
-            update(resource);
-            await(() -> phase("access").equals("Error") && !recorder.attempted.isEmpty()
-                    && recorder.attempted.getLast().accesses().iterator().next().principal().equals("bob"));
-            assertEquals(spec("alice", "read"), status("access").get("lastAppliedSpec"));
-            recorder.failure = null;
-            await(() -> phase("access").equals("Ready")
-                    && spec("bob", "write").equals(status("access").get("lastAppliedSpec"))
-                    && !recorder.forced.isEmpty());
-            assertEquals(2L, get("access").getMetadata().getGeneration());
-            assertEquals("bob", recorder.forced.getLast().accesses().iterator().next().principal());
-        }
-    }
-
-    @Test
-    void invalidSiblingDoesNotBlockPeriodicReconciliationAndFailedListNeverAppliesEmptySource() throws Exception {
-        create("access", spec("alice", "read"));
-        var recorder = new Recorder();
-        try (var provider = provider(150)) {
-            provider.start(recorder);
-            await(() -> !recorder.forced.isEmpty());
-            create("invalid", Map.of("resources", "invalid"));
-            await(() -> phase("invalid").equals("Error"));
-            int count = recorder.forced.size();
-            await(() -> recorder.forced.size() > count);
-            assertEquals("Ready", phase("access"));
-            assertNull(status("access").get("lastError"));
-            server.expect().get().withPath("/apis/com.example.ru/v1/dataaccesses")
-                    .andReturn(403, "forbidden").once();
-            // Failed catalog reads must not be confused with removal of every resource.
-            Thread.sleep(400);
-            assertTrue(recorder.forced.stream().allMatch(state -> state.accesses().size() == 1));
-        }
-    }
-
-    @Test
-    void missingSecretAtStartupAndDuringPeriodicPassOnlyMarksItsOwner() throws Exception {
-        create("access", spec("alice", "read"));
-        create("identity", Map.of("resources", List.of(), "identities", List.of(Map.of(
-                "backend", "db", "name", "alice", "passwordSecretRef", Map.of("name", "missing", "key", "password")))));
-        var recorder = new Recorder();
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> phase("identity").equals("Error") && phase("access").equals("Ready"));
-            await(() -> recorder.forced.size() >= 2);
-            assertEquals("Ready", phase("access"));
-            assertNull(status("access").get("lastError"));
-            assertTrue(status("identity").get("lastError").toString().contains("Password Secret 'missing'"));
-            assertTrue(recorder.forced.stream().allMatch(state -> state.accesses().size() == 1 && state.identities().isEmpty()));
-        }
-    }
-
-    @Test
-    void failedDeletionIsRetriedWithEmptySourceAfterResourceDisappears() throws Exception {
-        create("access", spec("alice", "read"));
-        var recorder = new Recorder();
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> phase("access").equals("Ready"));
-            recorder.failure = new StateReconciliationException("Backend unavailable", null);
-            delete("access");
-            await(() -> get("access") == null && recorder.attempted.contains(PactState.empty()));
-            recorder.failure = null;
-            await(() -> recorder.forced.contains(PactState.empty()));
-        }
-    }
-
-    @Test
-    void periodicPassReadsFreshSecretVersionsWithoutRetainingPasswordsInStatus() throws Exception {
+    @Test void unitFinishesAcceptedSnapshotAndPollingPicksUpSecretRotation() throws Exception {
         var secret = client.secrets().inNamespace("default").resource(new SecretBuilder()
-                .withNewMetadata().withName("credentials").withNamespace("default").endMetadata()
-                .withData(Map.of("password", encode("first-password"))).build()).create();
-        create("identity", Map.of("resources", List.of(), "identities", List.of(Map.of(
-                "backend", "db", "name", "alice", "passwordSecretRef", Map.of("name", "credentials", "key", "password")))));
-        var recorder = new Recorder();
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            await(() -> !recorder.forced.isEmpty());
-            secret.setData(Map.of("password", encode("new-password")));
-            var replacement = client.secrets().inNamespace("default").resource(secret).update();
-            await(() -> recorder.forced.getLast().identities().iterator().next().passwordVersion()
-                    .equals(replacement.getMetadata().getResourceVersion()));
-            await(() -> phase("identity").equals("Ready"));
-            assertFalse(status("identity").toString().contains("new-password"));
-            assertFalse(status("identity").toString().contains("first-password"));
+                .withNewMetadata().withNamespace("default").withName("credentials").endMetadata()
+                .withData(Map.of("password", encode("initial"))).build()).create();
+        create("account", Map.of("resources", List.of(), "identities", List.of(Map.of(
+                "backend", "accounts", "name", "alice", "passwordSecretRef", Map.of("name", "credentials", "key", "password")))));
+        var accounts = new Units("accounts");
+        var store = new InMemoryUnitStore();
+        accounts.beforeWrite = () -> {
+            accounts.beforeWrite = () -> {};
+            secret.setData(Map.of("password", encode("rotated")));
+            client.secrets().inNamespace("default").resource(secret).update();
+        };
+        var initial = secret.getMetadata().getResourceVersion();
+        try (var provider = new KubernetesStateProvider(client,
+                KubernetesConfig.from(Map.of("informer-resync-millis", "300", "secret-check-interval-millis", "250")))) {
+            provider.startUnits(new UnitEngine("dev", store, List.of(accounts), Set.of()));
+            String rotated = client.secrets().inNamespace("default").withName("credentials").get().getMetadata().getResourceVersion();
+            assertNotEquals(initial, rotated);
+            await(() -> accounts.applied.size() >= 2);
+            Thread.sleep(650); // More than two unchanged Secret polls and informer resyncs.
+            assertEquals(List.of(initial, rotated), accounts.passwordVersions);
+            assertTrue(status("account").isEmpty());
+            assertTrue(store.load("dev", "accounts").containsKey("all"));
         }
-    }
-
-    @Test
-    void slowPeriodicPassSerializesEventsAndDoesNotAccumulateTimerTicks() throws Exception {
-        create("access", spec("alice", "read"));
-        var recorder = new Recorder();
-        recorder.entered = new CountDownLatch(1);
-        recorder.release = new CountDownLatch(1);
-        try (var provider = provider(100)) {
-            provider.start(recorder);
-            assertTrue(recorder.entered.await(10, TimeUnit.SECONDS));
-            int ordinary = recorder.applied.size();
-            var resource = get("access");
-            resource.setAdditionalProperty("spec", spec("bob", "write"));
-            resource.getMetadata().setGeneration(2L);
-            update(resource);
-            Thread.sleep(350);
-            assertEquals(ordinary, recorder.applied.size(), "Event must wait for running periodic pass");
-            assertEquals(1, recorder.attempted.size(), "Slow work must not spawn concurrent timer passes");
-            recorder.release.countDown();
-            awaitSpec("access", spec("bob", "write"));
-            await(() -> recorder.forced.getLast().accesses().iterator().next().principal().equals("bob"));
-            assertEquals(1, recorder.maximum.get());
-        } finally { recorder.release.countDown(); }
-    }
-
-    private KubernetesStateProvider provider(long interval) {
-        return new KubernetesStateProvider(client, new KubernetesConfig("com.example.ru", "v1", "dataaccesses",
-                60_000, 30, List.of(), interval));
     }
 
     private void create(String name, Map<String, ?> spec) {
@@ -477,11 +354,6 @@ class KubernetesPeriodicReconciliationTest {
         var resource = get(name);
         return resource != null && resource.getAdditionalProperties().get("status") instanceof Map<?, ?> value ? value : Map.of();
     }
-    private String phase(String name) { return String.valueOf(status(name).get("phase")); }
-    private void awaitSpec(String name, Map<String, ?> expected) throws Exception {
-        try { await(() -> expected.equals(status(name).get("lastAppliedSpec"))); }
-        catch (AssertionError timeout) { throw new AssertionError("Expected " + expected + "; status=" + status(name), timeout); }
-    }
     private static String encode(String value) { return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8)); }
     private static Map<String, ?> spec(String user, String permission) {
         return Map.of("resources", List.of(Map.of("registry", Map.of("name", "repo"),
@@ -496,36 +368,4 @@ class KubernetesPeriodicReconciliationTest {
         fail("Timed out waiting for periodic reconciliation");
     }
 
-    private static class Recorder implements StateReconciler {
-        final List<PactState> applied = new CopyOnWriteArrayList<>();
-        final List<PactState> attempted = new CopyOnWriteArrayList<>();
-        final List<PactState> forced = new CopyOnWriteArrayList<>();
-        final AtomicInteger running = new AtomicInteger(), maximum = new AtomicInteger();
-        volatile StateReconciliationException failure;
-        CountDownLatch entered, release;
-        public void restoreAppliedState(PactState state) { }
-        public void apply(PactState state) throws StateReconciliationException { run(state, false); }
-        public void reapply(PactState state) throws StateReconciliationException { run(state, true); }
-        private void run(PactState state, boolean force) throws StateReconciliationException {
-            maximum.accumulateAndGet(running.incrementAndGet(), Math::max);
-            try {
-                if (force) {
-                    attempted.add(state);
-                    if (entered != null) entered.countDown();
-                    if (release != null && !release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocked periodic pass");
-                }
-                if (failure != null) throw failure;
-                (force ? forced : applied).add(state);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new StateReconciliationException("Interrupted", e);
-            } finally { running.decrementAndGet(); }
-        }
-    }
-
-    private record RecordingBackend(String id, List<PactState> applied) implements Backend {
-        RecordingBackend(String id) { this(id, new CopyOnWriteArrayList<>()); }
-        public void validateIdentities(Set<Identity> identities) { }
-        public void apply(PactState state) { applied.add(state.withoutSecrets()); }
-    }
 }

@@ -27,7 +27,8 @@ class PactConfigValidatorTest
                                 "artifact-keeper",
                                 Map.of()
                         )
-                )
+                ),
+                new StateStoreConfig("test", "jdbc:postgresql://localhost/pact", "writer", "test")
         );
 
         assertDoesNotThrow(

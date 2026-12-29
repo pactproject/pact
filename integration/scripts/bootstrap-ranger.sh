@@ -63,9 +63,9 @@ ensure_service() {
 # These fixture URLs are never contacted by the policy API tests.
 ensure_service "$RANGER_SERVICE_NAME" hdfs \
     '{"username":"hdfs","password":"hdfs","fs.default.name":"hdfs://localhost:9000","hadoop.security.authentication":"simple","hadoop.security.authorization":"true"}'
-ensure_service "${RANGER_OZONE_SERVICE_NAME:-dev_ozone}" ozone \
+ensure_service "${RANGER_OZONE_SERVICE_NAME:-pact-it-ozone}" ozone \
     '{"username":"ozone","password":"ozone","ozone.om.http-address":"http://localhost:9874","hadoop.security.authentication":"simple"}'
-ensure_service "${RANGER_TRINO_SERVICE_NAME:-dev_trino}" trino \
+ensure_service "${RANGER_TRINO_SERVICE_NAME:-pact-it-trino}" trino \
     '{"username":"trino","jdbc.driverClassName":"io.trino.jdbc.TrinoDriver","jdbc.url":"jdbc:trino://localhost:8080"}'
-ensure_service "${RANGER_KAFKA_SERVICE_NAME:-dev_kafka}" kafka \
+ensure_service "${RANGER_KAFKA_SERVICE_NAME:-pact-it-kafka}" kafka \
     '{"username":"kafka","password":"kafka","zookeeper.connect":"localhost:2181"}'

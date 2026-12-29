@@ -41,6 +41,10 @@ public final class ArtifactKeeperHttpClient
     private final int perPage;
     private final RateLimitPolicy rateLimit;
 
+    @Override public void close() {
+        httpClient.close();
+    }
+
     public ArtifactKeeperHttpClient(
             String baseUrl,
             String token
@@ -107,6 +111,20 @@ public final class ArtifactKeeperHttpClient
                         : DEFAULT_PER_PAGE,
                 artifactKeeperConfig.apiProfile()
         );
+    }
+
+    @Override public String peerId() throws ArtifactKeeperClientException {
+        var response = request("GET", "/api/v1/peers/identity", null, null);
+        var id = text(response, "peer_id");
+        try {
+            var uuid = java.util.UUID.fromString(id);
+            if (!uuid.toString().equalsIgnoreCase(id) || uuid.equals(new java.util.UUID(0, 0))) {
+                throw new IllegalArgumentException();
+            }
+            return uuid.toString();
+        } catch (IllegalArgumentException failure) {
+            throw new ArtifactKeeperClientException("Invalid local peer ID");
+        }
     }
 
     @Override

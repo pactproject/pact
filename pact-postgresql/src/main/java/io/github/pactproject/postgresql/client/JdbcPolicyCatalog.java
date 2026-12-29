@@ -16,14 +16,40 @@ final class JdbcPolicyCatalog {
     private static final String ROUTINES = "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace ";
 
     private final Connection connection;
+    private final String database;
     private final Map<GrantTarget, ObjectRow> catalog = new HashMap<>();
+    private final Map<LeafKey, List<GrantTarget>> candidates = new HashMap<>();
+    // A null name selects the whole level for patterns. Keep all schema and overload
+    // variants until matchesPath checks their parents and canonical routine OIDs.
+    private record LeafKey(GrantLevel level, String name) {
+        static LeafKey of(Rule rule) {
+            var level = rule.leaf();
+            return new LeafKey(level, level == GrantLevel.DATABASE ? null : rule.selectors().get(level).name().exact());
+        }
+    }
     private final Map<RoutineLookup, Long> routineLookup = new HashMap<>();
     private final Map<Long, Long> ownedSequences = new HashMap<>();
     private final List<Rule> rules;
 
     JdbcPolicyCatalog(Connection connection, String database, List<Rule> rules) throws SQLException {
+        this(connection, database, rules, false);
+    }
+
+    static NativeDefaults schemaDefaults(Connection connection, String database, List<Rule> rules, int version)
+            throws SQLException {
+        if (rules.stream().noneMatch(r -> r.defaults() != null)) return new NativeDefaults(Set.of(), Set.of());
+        // Used only when no ownership transitions need projection.
+        return new JdbcPolicyCatalog(connection, database, rules, true).defaults(Map.of(), version);
+    }
+
+    private JdbcPolicyCatalog(Connection connection, String database, List<Rule> rules, boolean schemasOnly)
+            throws SQLException {
         this.connection = connection;
+        this.database = database;
         this.rules = rules;
+        for (Rule rule : rules) {
+            candidates.computeIfAbsent(LeafKey.of(rule), ignored -> new ArrayList<>());
+        }
         read(database, GrantLevel.DATABASE, """
                 SELECT d.oid, NULL, NULL, d.datname, pg_catalog.pg_get_userbyid(d.datdba), NULL, NULL
                 FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database() AND NOT d.datistemplate
@@ -33,6 +59,7 @@ final class JdbcPolicyCatalog {
         }
         read(database, GrantLevel.SCHEMA, "SELECT n.oid, NULL, NULL, n.nspname, pg_catalog.pg_get_userbyid(n.nspowner), NULL, NULL "
                 + "FROM pg_catalog.pg_namespace n WHERE " + SCHEMAS);
+        if (schemasOnly) return;
         read(database, GrantLevel.TABLE, "SELECT c.oid, n.nspname, NULL, c.relname, pg_catalog.pg_get_userbyid(c.relowner), c.relkind, NULL "
                 + RELATIONS + "WHERE " + TABLES + " AND " + SCHEMAS);
         read(database, GrantLevel.COLUMN, "SELECT c.oid, n.nspname, c.relname, a.attname, pg_catalog.pg_get_userbyid(c.relowner), c.relkind, a.attnum "
@@ -54,7 +81,24 @@ final class JdbcPolicyCatalog {
         if (rules.stream().anyMatch(rule -> !rule.ownership().isEmpty())) readDependencies();
     }
 
+    static GrantTarget target(String database, GrantLevel level, String schema, String parentOrArgs, String name) {
+        return switch (level) {
+            case DATABASE -> new GrantTarget(name, null, null, null);
+            case SCHEMA -> new GrantTarget(database, name, null, null);
+            case TABLE -> new GrantTarget(database, schema, name, null);
+            case COLUMN -> new GrantTarget(database, schema, parentOrArgs, name);
+            case SEQUENCE -> new GrantTarget(database, schema, null, null, name);
+            case FUNCTION -> new GrantTarget(database, schema, null, null, null,
+                    new RoutineSignature(name, parentOrArgs));
+            case PROCEDURE -> new GrantTarget(database, schema, null, null, null, null,
+                    new RoutineSignature(name, parentOrArgs));
+            case FOREIGN_DATA_WRAPPER -> new GrantTarget(database, null, null, null, null, null, null, name, null);
+            case FOREIGN_SERVER -> new GrantTarget(database, null, null, null, null, null, null, null, name);
+        };
+    }
+
     private void read(String database, GrantLevel level, String sql) throws SQLException {
+        var all = candidates.get(new LeafKey(level, null));
         try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
             while (rows.next()) {
                 long oid = oid(rows, 1);
@@ -64,22 +108,13 @@ final class JdbcPolicyCatalog {
                 String owner = required(rows, 5);
                 String kind = rows.getString(6);
                 int subId = rows.getInt(7);
-                GrantTarget target = switch (level) {
-                    case DATABASE -> new GrantTarget(name, null, null, null);
-                    case SCHEMA -> new GrantTarget(database, name, null, null);
-                    case TABLE -> new GrantTarget(database, schema, name, null);
-                    case COLUMN -> new GrantTarget(database, schema, parentOrArgs, name);
-                    case SEQUENCE -> new GrantTarget(database, schema, null, null, name);
-                    case FUNCTION -> new GrantTarget(database, schema, null, null, null,
-                            new RoutineSignature(name, parentOrArgs));
-                    case PROCEDURE -> new GrantTarget(database, schema, null, null, null, null,
-                            new RoutineSignature(name, parentOrArgs));
-                    case FOREIGN_DATA_WRAPPER -> new GrantTarget(database, null, null, null, null, null, null, name, null);
-                    case FOREIGN_SERVER -> new GrantTarget(database, null, null, null, null, null, null, null, name);
-                };
+                GrantTarget target = target(database, level, schema, parentOrArgs, name);
                 if (target.level() != level || catalog.putIfAbsent(target, new ObjectRow(oid, subId, owner, kind)) != null) {
                     throw new SQLException("Invalid or duplicate PostgreSQL catalog target: " + target);
                 }
+                if (all != null) all.add(target);
+                var exact = candidates.get(new LeafKey(level, name));
+                if (exact != null) exact.add(target);
             }
         }
     }
@@ -100,16 +135,25 @@ final class JdbcPolicyCatalog {
         }
     }
 
-    Materialized materialize(int serverVersion) throws SQLException {
+    record OwnerPolicy(Set<Ownership> assignments, Map<GrantTarget, String> changes, NativeDefaults defaults) {}
+
+    OwnerPolicy ownerPolicy(int serverVersion) throws SQLException {
         Map<GrantTarget, String> declared = owners(Map.of());
         Map<GrantTarget, String> projected = projectOwners(declared);
         if (!declared.equals(owners(projected))) {
             throw new SQLException("PostgreSQL owner-filtered ownership does not stabilize after projected assignment");
         }
-        Set<Grant> grants = grants(projected, serverVersion);
+        var defaults = defaults(projected, serverVersion);
         Set<Ownership> ownerships = new HashSet<>();
         declared.forEach((target, role) -> ownerships.add(new Ownership(target, role)));
-        return new Materialized(Set.copyOf(grants), Set.copyOf(ownerships));
+        projected.entrySet().removeIf(entry -> entry.getValue().equals(catalog.get(entry.getKey()).owner()));
+        return new OwnerPolicy(Set.copyOf(ownerships), Map.copyOf(projected), defaults);
+    }
+
+    Materialized materialize(int serverVersion) throws SQLException {
+        var policy = ownerPolicy(serverVersion);
+        var grants = grants(policy.changes(), serverVersion, policy.defaults());
+        return new Materialized(Set.copyOf(grants), policy.assignments(), policy.defaults());
     }
 
     Map<GrantTarget, ObjectRow> objects() {
@@ -132,7 +176,6 @@ final class JdbcPolicyCatalog {
             if (rule.ownership().isEmpty()) continue;
             for (GrantTarget leaf : matchingLeaves(rule, projected)) {
                 for (GrantLevel level : rule.ownership()) {
-                    if (!level.isAncestorOf(leaf.level())) continue;
                     GrantTarget target = leaf.pathTo(level);
                     if ("a".equals(catalog.get(target).kind())) {
                         throw new SQLException("PostgreSQL aggregate ownership is unsupported: " + target);
@@ -174,24 +217,84 @@ final class JdbcPolicyCatalog {
         return projected;
     }
 
-    private Set<Grant> grants(Map<GrantTarget, String> projected, int serverVersion) throws SQLException {
+    private NativeDefaults defaults(Map<GrantTarget, String> projected, int version) throws SQLException {
+        Set<DefaultPrivilegeScope> scopes = new HashSet<>();
+        Set<DefaultPrivilegeGrant> grants = new HashSet<>();
+        for (Rule rule : rules) {
+            if (rule.defaults() == null) continue;
+            String schema = rule.selectors().get(GrantLevel.SCHEMA).name().exact();
+            var target = new GrantTarget(database, schema, null, null);
+            if (!catalog.containsKey(target)) throw new SQLException("Missing default privilege schema");
+            String creator = rule.defaults().creator();
+            if (creator == null) {
+                creator = projected.getOrDefault(target, catalog.get(target).owner());
+                if ("pg_database_owner".equals(creator)) {
+                    var db = target.pathTo(GrantLevel.DATABASE);
+                    creator = projected.getOrDefault(db, catalog.get(db).owner());
+                }
+            }
+            for (var entry : rule.defaults().permissions().entrySet()) {
+                var scope = new DefaultPrivilegeScope(database, schema, creator, entry.getKey());
+                scopes.add(scope);
+                for (var privilege : entry.getValue()) {
+                    validatePrivilege(target, privilege, version);
+                    grants.add(new DefaultPrivilegeGrant(scope, rule.principal(), privilege));
+                }
+            }
+        }
+        return new NativeDefaults(Set.copyOf(scopes), Set.copyOf(grants));
+    }
+
+    private Set<Grant> grants(Map<GrantTarget, String> projected, int serverVersion, NativeDefaults defaults) throws SQLException {
         Set<Grant> grants = new HashSet<>();
         Set<Grant> denied = new HashSet<>();
+        Set<DefaultPrivilegeOverride> overrides = new HashSet<>();
         for (Rule rule : rules) {
             for (GrantTarget leaf : matchingLeaves(rule, projected)) {
                 collectGrants(rule.permissions(), leaf, rule.principal(), serverVersion, grants);
                 collectGrants(rule.denyPermissions(), leaf, rule.principal(), serverVersion, denied);
+                if (!defaults.grants().isEmpty() && rule.exact()) {
+                    for (var level : rule.permissions().keySet()) {
+                        if (isDefaultLevel(level)) {
+                            overrides.add(new DefaultPrivilegeOverride(leaf.pathTo(level), rule.principal(),
+                                    DefaultPrivilegeType.forLevel(level)));
+                        }
+                    }
+                }
+            }
+        }
+        if (!defaults.grants().isEmpty()) {
+            Map<DefaultPrivilegeScope, List<DefaultPrivilegeGrant>> byScope = new HashMap<>();
+            for (var grant : defaults.grants()) {
+                byScope.computeIfAbsent(grant.scope(), ignored -> new ArrayList<>()).add(grant);
+            }
+            for (var target : catalog.keySet()) {
+                if (!isDefaultLevel(target.level())) continue;
+                var type = DefaultPrivilegeType.forLevel(target.level());
+                String owner = projected.getOrDefault(target, catalog.get(target).owner());
+                var scope = new DefaultPrivilegeScope(database, target.schema(), owner, type);
+                for (var grant : byScope.getOrDefault(scope, List.of())) {
+                    if (!overrides.contains(new DefaultPrivilegeOverride(target, grant.role(), type))) {
+                        grants.add(new Grant(target, grant.role(), grant.privilege()));
+                    }
+                }
             }
         }
         grants.removeAll(denied);
         return grants;
     }
 
+    private static boolean isDefaultLevel(GrantLevel level) {
+        return switch (level) {
+            case TABLE, SEQUENCE, FUNCTION, PROCEDURE -> true;
+            default -> false;
+        };
+    }
+
     private void collectGrants(Map<GrantLevel, Set<Privilege>> permissions, GrantTarget leaf, String principal,
             int serverVersion, Set<Grant> grants) throws SQLException {
         for (var entry : permissions.entrySet()) {
             GrantLevel level = entry.getKey();
-            if (!level.isAncestorOf(leaf.level())) continue;
             GrantTarget target = leaf.pathTo(level);
             for (Privilege privilege : entry.getValue()) {
                 validatePrivilege(target, privilege, serverVersion);
@@ -211,10 +314,9 @@ final class JdbcPolicyCatalog {
 
     private List<GrantTarget> matchingLeaves(Rule rule, Map<GrantTarget, String> projected) throws SQLException {
         List<GrantTarget> result = new ArrayList<>();
-        for (var entry : catalog.entrySet()) {
-            GrantTarget target = entry.getKey();
-            ObjectRow row = entry.getValue();
-            if (rule.leaves().contains(target.level()) && matchesPath(rule, target, row)
+        for (GrantTarget target : candidates.get(LeafKey.of(rule))) {
+            ObjectRow row = catalog.get(target);
+            if (matchesPath(rule, target, row)
                     && (rule.owner() == null || rule.owner().equals(projected.getOrDefault(target, row.owner())))) {
                 result.add(target);
             }
@@ -225,7 +327,6 @@ final class JdbcPolicyCatalog {
     private boolean matchesPath(Rule rule, GrantTarget target, ObjectRow row) throws SQLException {
         for (var entry : rule.selectors().entrySet()) {
             GrantLevel level = entry.getKey();
-            if (!level.isAncestorOf(target.level())) continue;
             Selector selector = entry.getValue();
             String name = switch (level) {
                 case SCHEMA -> target.schema();
@@ -275,5 +376,6 @@ final class JdbcPolicyCatalog {
 
     record ObjectRow(long oid, int subId, String owner, String kind) { }
     private record RoutineLookup(String schema, String name, String arguments) { }
-    record Materialized(Set<Grant> grants, Set<Ownership> ownerships) { }
+    record NativeDefaults(Set<DefaultPrivilegeScope> scopes, Set<DefaultPrivilegeGrant> grants) {}
+    record Materialized(Set<Grant> grants, Set<Ownership> ownerships, NativeDefaults defaults) { }
 }

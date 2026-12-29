@@ -1,10 +1,10 @@
 package io.github.pactproject.elasticsearch;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.pactproject.api.*;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.elasticsearch.api.*;
 import io.github.pactproject.elasticsearch.client.ElasticsearchHttpClient;
@@ -32,12 +32,12 @@ class ElasticsearchLiveIntegrationTest {
 
     @Test
     void recreatedIndexAndNativeUsernameFollowNamesWhileRevocationAndOutsideBoundaryRemainEffective() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.AUTHORITATIVE)) {
+        try (var f = new Fixture()) {
             String user = f.createUser("recreated-reader"), index = f.index("logs"), outside = f.index("private");
             f.admin("PUT", "/" + index + "/_doc/1?refresh=true", "{}", 201);
             f.admin("PUT", "/" + outside + "/_doc/1?refresh=true", "{}", 201);
             var desired = new PactState(Set.of(indices(user, index, "read")));
-            f.backend.prepareTransaction(PactState.empty(), desired).apply();
+            f.backend.apply(desired);
             f.as(user, "Fixture-it-Dd4!", "GET", "/" + index + "/_search", null, 200);
             var role = f.client.getRole(roleName(user)).deepCopy();
             f.admin("DELETE", "/" + index, null, 200);
@@ -45,17 +45,17 @@ class ElasticsearchLiveIntegrationTest {
             // Index privileges are native name/pattern selectors, not UUID bindings.
             f.as(user, "Fixture-it-Dd4!", "GET", "/" + index + "/_search", null, 200);
             f.as(user, "Fixture-it-Dd4!", "GET", "/" + outside + "/_search", null, 403);
-            var pending = f.backend.prepareTransaction(desired, desired);
+            f.backend.preview(desired);
             f.admin("DELETE", "/_security/user/" + user, null, 200);
-            assertThrows(BackendOperationException.class, pending::apply);
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> f.backend.apply(desired));
             assertEquals(role, f.client.getRole(roleName(user)));
             f.client.putUser(user, JSON.readTree("{\"password\":\"Recreated-it-Name2!\",\"roles\":[],\"full_name\":\"Replacement profile\"}"));
             f.as(user, "Recreated-it-Name2!", "GET", "/" + index + "/_search", null, 403);
-            f.backend.prepareTransaction(desired, desired).apply();
+            f.backend.apply(desired);
             assertEquals("Replacement profile", f.client.getUser(user).path("full_name").asText());
             f.as(user, "Recreated-it-Name2!", "GET", "/" + index + "/_search", null, 200);
             f.as(user, "Recreated-it-Name2!", "GET", "/" + outside + "/_search", null, 403);
-            f.backend.prepareTransaction(desired, PactState.empty()).apply();
+            f.backend.apply(PactState.empty());
             f.as(user, "Recreated-it-Name2!", "GET", "/" + index + "/_search", null, 403);
             assertNull(f.client.getRole(roleName(user)));
         }
@@ -63,19 +63,21 @@ class ElasticsearchLiveIntegrationTest {
 
     @Test
     void enforcesIndexAndClusterPrivilegesAndRotatesOnlyExplicitSecrets() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.MANAGED)) {
+        try (var f = new Fixture()) {
             String user = f.user("reader"), index = f.index("logs"), other = f.index("private");
             f.admin("PUT", "/" + index + "/_doc/1?refresh=true", "{\"message\":\"visible\"}", 201);
             f.admin("PUT", "/" + other + "/_doc/1?refresh=true", "{\"message\":\"private\"}", 201);
             var initial = new PactState(Set.of(indices(user, index, "read"), cluster(user, "monitor")),
                     Set.of(identity(user, "1", "Initial-it-Aa1!")));
-            f.backend.prepareTransaction(PactState.empty(), initial).apply();
+            var observed = new ObservedClient(f.client);
+            observed.failAfterUserWrite = false;
+            var session = new UnitSession(new ElasticsearchUnits(BACKEND, f.config, observed));
+            session.apply(initial);
             var role = f.client.getRole(roleName(user));
             assertEquals(BACKEND, role.path("metadata").path("pact_backend_id").asText());
             assertEquals(user, role.path("metadata").path("pact_principal").asText());
-            var observed = new ObservedClient(f.client);
-            observed.failAfterUserWrite = false;
-            new ElasticsearchBackend(BACKEND, f.config, observed).prepareTransaction(initial.withoutSecrets(), initial).apply();
+            observed.writes = 0;
+            session.apply(initial);
             assertEquals(0, observed.writes, "Server defaults must not trigger repeated role/user writes");
             f.as(user, "Initial-it-Aa1!", "GET", "/" + index + "/_search", null, 200);
             f.as(user, "Initial-it-Aa1!", "POST", "/" + index + "/_doc", "{}", 403);
@@ -83,10 +85,10 @@ class ElasticsearchLiveIntegrationTest {
             f.as(user, "Initial-it-Aa1!", "GET", "/_cluster/health", null, 200);
             f.as(user, "Initial-it-Aa1!", "PUT", "/_cluster/settings", "{\"persistent\":{\"cluster.max_shards_per_node\":1000}}", 403);
             var rotated = new PactState(initial.accesses(), Set.of(identity(user, "2", "Rotated-it-Bb2!")));
-            f.backend.prepareTransaction(initial.withoutSecrets(), rotated).apply();
+            session.apply(rotated);
             f.as(user, "Initial-it-Aa1!", "GET", "/_security/_authenticate", null, 401);
             f.as(user, "Rotated-it-Bb2!", "GET", "/_security/_authenticate", null, 200);
-            f.backend.prepareTransaction(rotated.withoutSecrets(), PactState.empty()).apply();
+            session.apply(PactState.empty());
             assertNull(f.client.getRole(roleName(user)));
             assertNotNull(f.client.getUser(user));
             f.as(user, "Rotated-it-Bb2!", "GET", "/" + index + "/_search", null, 403);
@@ -95,33 +97,33 @@ class ElasticsearchLiveIntegrationTest {
 
     @Test
     void createsIdentityOnlyAndPreservesOperatorPasswordAcrossReconciliation() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.MANAGED)) {
+        try (var f = new Fixture()) {
             String user = f.user("operator");
             var state = new PactState(Set.of(), Set.of(new Identity(BACKEND, user, true, null, null, null)));
-            f.backend.prepareTransaction(PactState.empty(), state).apply();
+            f.backend.apply(state);
             assertEquals(Set.of(), roles(f.client.getUser(user)));
             assertNull(f.client.getRole(roleName(user)));
             f.client.updatePassword(user, "Manual-it-Cc3!");
-            f.backend.prepareTransaction(state, state).apply();
+            f.backend.apply(state);
             f.as(user, "Manual-it-Cc3!", "GET", "/_security/_authenticate", null, 200);
-            f.backend.prepareTransaction(state, PactState.empty()).apply();
+            f.backend.apply(PactState.empty());
             f.as(user, "Manual-it-Cc3!", "GET", "/_security/_authenticate", null, 200);
         }
     }
 
     @Test
-    void managedModeRevokesDeclaredRolesAndPreservesForeignRolesAndSharedDefinitions() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.MANAGED)) {
-            String user = f.createUser("managed"), external = f.role("external"), mixed = f.role("mixed");
+    void exactAssignmentsPreserveSharedDefinitionsAndProfile() throws Exception {
+        try (var f = new Fixture()) {
+            String user = f.createUser("assigned"), external = f.role("external"), mixed = f.role("mixed");
             f.client.putUser(user, JSON.readTree("{\"roles\":[\"" + external + "\"],\"metadata\":{\"note\":\"keep\"}}"));
             JsonNode shared = f.client.getRole(mixed);
             var desired = new PactState(Set.of(cluster(user, null, mixed, "monitoring_user")));
-            f.backend.prepareTransaction(PactState.empty(), desired).apply();
-            assertEquals(Set.of(external, mixed, "monitoring_user"), roles(f.client.getUser(user)));
+            f.backend.apply(desired);
+            assertEquals(Set.of(mixed, "monitoring_user"), roles(f.client.getUser(user)));
             assertNull(f.client.getRole(roleName(user)));
             assertEquals(shared, f.client.getRole(mixed));
-            f.backend.prepareTransaction(desired, PactState.empty()).apply();
-            assertEquals(Set.of(external), roles(f.client.getUser(user)));
+            f.backend.apply(PactState.empty());
+            assertEquals(Set.of(), roles(f.client.getUser(user)));
             assertEquals("keep", f.client.getUser(user).path("metadata").path("note").asText());
             assertEquals(shared, f.client.getRole(mixed));
         }
@@ -129,19 +131,18 @@ class ElasticsearchLiveIntegrationTest {
 
     @Test
     void authoritativeModeRemovesMixedRoleAssignmentsOnlyInsideDeclaredUserScope() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.AUTHORITATIVE)) {
+        try (var f = new Fixture()) {
             String user = f.createUser("authoritative"), other = f.createUser("unmanaged"), mixed = f.role("mixed");
             JsonNode assigned = JSON.readTree("{\"roles\":[\"" + mixed + "\"]}");
             f.client.putUser(user, assigned);
             f.client.putUser(other, assigned);
             JsonNode definition = f.client.getRole(mixed);
             var desired = new PactState(Set.of(cluster(user, "monitor", "monitoring_user")));
-            var tx = f.backend.prepareTransaction(PactState.empty(), desired);
-            tx.apply();
+            f.backend.apply(desired);
             assertEquals(Set.of(roleName(user), "monitoring_user"), roles(f.client.getUser(user)));
             assertEquals(Set.of(mixed), roles(f.client.getUser(other)));
             assertEquals(definition, f.client.getRole(mixed));
-            tx.rollback();
+            f.backend.apply(PactState.empty());
             assertEquals(Set.of(), roles(f.client.getUser(user)));
             assertEquals(Set.of(mixed), roles(f.client.getUser(other)));
             assertNull(f.client.getRole(roleName(user)));
@@ -150,32 +151,30 @@ class ElasticsearchLiveIntegrationTest {
 
     @Test
     void invalidReferencesAndReservedUsersFailBeforeCreatingAccounts() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.MANAGED)) {
+        try (var f = new Fixture()) {
             String user = f.user("must-not-exist");
             var ensure = new Identity(BACKEND, user, true, null, null, null);
             for (Access bad : List.of(cluster(user, null, f.prefix + "missing-role"),
                     cluster(user, "not_a_privilege"), indices(user, "*", "not_a_privilege"))) {
-                assertThrows(ValidationException.class, () -> f.backend.prepareTransaction(PactState.empty(),
-                        new PactState(Set.of(bad), Set.of(ensure))));
+                assertThrows(io.github.pactproject.spi.BackendException.class, () -> f.backend.apply(new PactState(Set.of(bad), Set.of(ensure))));
                 assertNull(f.client.getUser(user));
                 assertNull(f.client.getRole(roleName(user)));
             }
-            assertThrows(ValidationException.class, () -> f.backend.prepareTransaction(PactState.empty(),
-                    new PactState(Set.of(cluster("elastic", "monitor")))));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> f.backend.apply(new PactState(Set.of(cluster("elastic", "monitor")))));
         }
     }
 
     @Test
-    void compensatesAnAmbiguousSuccessfulUserWriteAfterTransportFailure() throws Exception {
-        try (var f = new Fixture(ElasticsearchReconciliationMode.AUTHORITATIVE)) {
-            String user = f.createUser("rollback"), external = f.role("external");
+    void cleansUpAnAmbiguousSuccessfulUserWriteAfterTransportFailure() throws Exception {
+        try (var f = new Fixture()) {
+            String user = f.createUser("lost-response"), external = f.role("external");
             f.client.putUser(user, JSON.readTree("{\"roles\":[\"" + external + "\"]}"));
             var fault = new ObservedClient(f.client);
-            var backend = new ElasticsearchBackend(BACKEND, f.config, fault);
-            var tx = backend.prepareTransaction(PactState.empty(), new PactState(Set.of(cluster(user, "monitor"))));
-            assertThrows(BackendOperationException.class, tx::apply);
+            var backend = new UnitSession(new ElasticsearchUnits(BACKEND, f.config, fault));
+            var desired = new PactState(Set.of(cluster(user, "monitor")));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
             assertEquals(Set.of(roleName(user)), roles(f.client.getUser(user)), "Write reached the real server before fault");
-            tx.rollback();
+            backend.apply(PactState.empty());
             assertEquals(Set.of(), roles(f.client.getUser(user)));
             assertNull(f.client.getRole(roleName(user)));
         }
@@ -186,11 +185,11 @@ class ElasticsearchLiveIntegrationTest {
         String ca = System.getenv("PACT_IT_ELASTICSEARCH_CA_CERTIFICATE");
         org.junit.jupiter.api.Assumptions.assumeTrue(ca != null && !ca.isBlank(),
                 "Private CA test requires PACT_IT_ELASTICSEARCH_CA_CERTIFICATE; use the focused TLS stack");
-        var config = config(ElasticsearchReconciliationMode.MANAGED, null);
+        var config = config(null);
         try (var untrusted = new ElasticsearchHttpClient(config)) {
             assertThrows(ElasticsearchClientException.class, untrusted::getPrivileges);
         }
-        try (var trusted = new ElasticsearchHttpClient(config(ElasticsearchReconciliationMode.MANAGED, Path.of(ca)))) {
+        try (var trusted = new ElasticsearchHttpClient(config(Path.of(ca)))) {
             assertTrue(trusted.getPrivileges().cluster().contains("monitor"));
         }
     }
@@ -214,9 +213,9 @@ class ElasticsearchLiveIntegrationTest {
         user.path("roles").forEach(role -> result.add(role.asText()));
         return result;
     }
-    private static ElasticsearchConfig config(ElasticsearchReconciliationMode mode, Path ca) {
+    private static ElasticsearchConfig config(Path ca) {
         return new ElasticsearchConfig(URI.create(required("PACT_IT_ELASTICSEARCH_ENDPOINT")),
-                required("PACT_IT_ELASTICSEARCH_USERNAME"), required("PACT_IT_ELASTICSEARCH_PASSWORD"), null, "ensure", mode, ca);
+                required("PACT_IT_ELASTICSEARCH_USERNAME"), required("PACT_IT_ELASTICSEARCH_PASSWORD"), null, "ensure", ca);
     }
     private static String required(String name) {
         String value = System.getenv(name);
@@ -228,15 +227,15 @@ class ElasticsearchLiveIntegrationTest {
         final String prefix = "pact-it-" + UUID.randomUUID().toString().replace("-", "") + "-";
         final ElasticsearchConfig config;
         final ElasticsearchHttpClient client;
-        final ElasticsearchBackend backend;
+        final UnitSession backend;
         final HttpClient http;
         final Set<String> users = new TreeSet<>(), sharedRoles = new TreeSet<>(), indices = new TreeSet<>();
 
-        Fixture(ElasticsearchReconciliationMode mode) throws Exception {
+        Fixture() throws Exception {
             String ca = System.getenv("PACT_IT_ELASTICSEARCH_CA_CERTIFICATE");
-            config = config(mode, ca == null || ca.isBlank() ? null : Path.of(ca));
+            config = config(ca == null || ca.isBlank() ? null : Path.of(ca));
             client = new ElasticsearchHttpClient(config);
-            backend = new ElasticsearchBackend(BACKEND, config, client);
+            backend = new UnitSession(new ElasticsearchUnits(BACKEND, config, client));
             var builder = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10));
             if (config.caCertificate() != null) builder.sslContext(trust(config.caCertificate()));
             http = builder.build();
@@ -304,6 +303,7 @@ class ElasticsearchLiveIntegrationTest {
     }
 
     private static final class ObservedClient implements ElasticsearchClient {
+        @Override public String clusterUuid() throws ElasticsearchClientException { return delegate.clusterUuid(); }
         private final ElasticsearchClient delegate;
         private boolean failAfterUserWrite = true;
         private int writes;

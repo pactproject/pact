@@ -1,12 +1,12 @@
 package io.github.pactproject.postgresql;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
-import io.github.pactproject.core.PactCore;
 import io.github.pactproject.postgresql.client.JdbcPostgreSqlClient;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -15,7 +15,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -42,8 +41,8 @@ class PostgreSqlRandomizedAclLiveIntegrationTest {
         var random = new Random(seed);
         System.out.printf("PostgreSQL randomized ACL replay seed=%d (0x%x), steps=%d, database=%s%n",
                 seed, seed, STEPS, fixture.database);
-        try (fixture; var core = new PactCore(List.of(new PostgreSqlBackend(BACKEND,
-                new JdbcPostgreSqlClient(fixture.config))))) {
+        try (fixture; var core = new UnitSession(new PostgreSqlUnits(BACKEND,
+                new JdbcPostgreSqlClient(fixture.config)))) {
             var tables = new TreeSet<String>();
             var rules = new TreeMap<String, Map<String, Set<String>>>();
             for (int i = 0; i < 4; i++) {
@@ -88,14 +87,14 @@ class PostgreSqlRandomizedAclLiveIntegrationTest {
                     String table = pick(random, tables);
                     String privilege = PRIVILEGES.get(random.nextInt(PRIVILEGES.size()));
                     fixture.manualGrant(role, table, privilege);
-                    core.reapply(state(fixture.database, tables, rules));
+                    core.apply(state(fixture.database, tables, rules));
                     assertActual(fixture, tables, rules, step, seed, "manual grant repair");
                     continue;
                 } else if (op == 6 && !tables.isEmpty()) {
                     // Recreate a same-name object with a new OID; force reconciliation repairs by name.
                     String table = pick(random, tables);
                     fixture.recreateTable(table);
-                    core.reapply(state(fixture.database, tables, rules));
+                    core.apply(state(fixture.database, tables, rules));
                     assertActual(fixture, tables, rules, step, seed, "forced recreation repair");
                     continue;
                 }
@@ -104,15 +103,13 @@ class PostgreSqlRandomizedAclLiveIntegrationTest {
                 core.apply(desired);
                 assertActual(fixture, tables, rules, step, seed, "apply");
                 if (step % 19 == 18) {
-                    core.reapply(desired);
+                    core.apply(desired);
                     assertActual(fixture, tables, rules, step, seed, "forced no-op reconciliation");
                 }
             }
 
-            // Releasing the last source reference releases the scope; it must retain the exact actual ACL.
-            Set<String> releasedAcls = fixture.readManagedAcls();
             core.apply(PactState.empty());
-            assertEquals(releasedAcls, fixture.readManagedAcls(), "last scope release should preserve actual ACLs");
+            assertEquals(Set.of(), fixture.readManagedAcls(), "final removal must revoke direct grants");
 
             // An explicit database scope with no grants is authoritative and revokes fixture ACLs.
             core.apply(new PactState(Set.of(), Set.of(), Set.of(

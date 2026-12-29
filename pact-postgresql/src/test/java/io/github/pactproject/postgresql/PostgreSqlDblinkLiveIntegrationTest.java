@@ -1,5 +1,8 @@
 package io.github.pactproject.postgresql;
 
+import io.github.pactproject.core.UnitSession;
+import io.github.pactproject.core.UnitEngine;
+
 import io.fabric8.kubernetes.api.model.GenericKubernetesResource;
 import io.fabric8.kubernetes.api.model.ObjectMetaBuilder;
 import io.fabric8.kubernetes.api.model.SecretBuilder;
@@ -7,13 +10,9 @@ import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
 import io.github.pactproject.api.Access;
-import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.exception.BackendOperationException;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.ApplyException;
 import io.github.pactproject.kubernetes.KubernetesStateProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
@@ -46,13 +45,6 @@ class PostgreSqlDblinkLiveIntegrationTest {
             .withKind("DataAccess").withNamespaced(true).build();
     private KubernetesClient kubernetesClient;
 
-    private static final Backend FAILING_BACKEND = new Backend() {
-        public String id() { return "zz-failure"; }
-        public void apply(PactState state) throws BackendOperationException {
-            if (!state.accesses().isEmpty()) throw new BackendOperationException("Injected later apply failure");
-        }
-    };
-
     @Test
     void precomputedVerifierEnablesPassThroughAndCleanupPreservesDeveloperMappings() throws Exception {
         String suffix = UUID.randomUUID().toString().replace("-", "");
@@ -71,7 +63,8 @@ class PostgreSqlDblinkLiveIntegrationTest {
             try {
                 execute(remoteAdmin, "CREATE DATABASE " + database);
                 try (Connection a = local.admin(database); Connection b = remote.admin(database);
-                     var core = new PactCore(List.of(local.backend(), remote.backend(), FAILING_BACKEND))) {
+                     var first = local.backend(); var second = remote.backend()) {
+                var core = engine(first, second);
                     assertEquals("false", scalar(a, "SELECT trusted::text FROM pg_available_extension_versions "
                             + "WHERE name='dblink' AND version=(SELECT default_version FROM pg_available_extensions WHERE name='dblink')"));
                     execute(a, "GRANT CREATE ON DATABASE " + database + " TO " + developer);
@@ -111,14 +104,14 @@ class PostgreSqlDblinkLiveIntegrationTest {
                     PactState wrapperAccess = provider.load();
                     assertEquals("false", scalar(a, "SELECT has_foreign_data_wrapper_privilege('" + developer
                             + "', 'dblink_fdw', 'USAGE')::text"));
-                    core.apply(wrapperAccess);
+                    reconcile(core, wrapperAccess);
                     assertEquals("true", scalar(a, "SELECT has_foreign_data_wrapper_privilege('" + developer
                             + "', 'dblink_fdw', 'USAGE')::text"));
                     assertEquals("false", scalar(a, "SELECT has_database_privilege('" + developer
                             + "', '" + database + "', 'CREATE')::text"));
                     try (var developerLogin = local.login(database, developer, developerPassword)) {
                         execute(developerLogin, "CREATE SERVER app_link FOREIGN DATA WRAPPER dblink_fdw OPTIONS "
-                                + "(host 'db-b', dbname '" + database + "', options '-csearch_path=', use_scram_passthrough 'true')");
+                                + "(" + remote.serverAddress() + ", dbname '" + database + "', options '-csearch_path=', use_scram_passthrough 'true')");
                         assertEquals(developer, scalar(developerLogin,
                                 "SELECT srvowner::regrole::text FROM pg_foreign_server WHERE srvname='app_link'"));
                     }
@@ -148,7 +141,7 @@ class PostgreSqlDblinkLiveIntegrationTest {
                         return cr;
                     });
                     PactState identityState = provider.load();
-                    core.apply(identityState);
+                    reconcile(core, identityState);
                     assertEquals("1", scalar(a, "SELECT count(*) FROM pg_roles WHERE rolname='" + role + "'"));
                     assertEquals("1", scalar(b, "SELECT count(*) FROM pg_roles WHERE rolname='" + role + "'"));
                     try (var localLogin = local.login(database, role, password);
@@ -170,15 +163,12 @@ class PostgreSqlDblinkLiveIntegrationTest {
                         return cr;
                     });
                     PactState desired = provider.load();
-                    var initialFailure = new HashSet<>(desired.accesses());
-                    initialFailure.add(new Access("probe", new Resource(FAILING_BACKEND.id(), Map.of("name", "fault")), Map.of()));
-                    assertThrows(ApplyException.class, () -> core.apply(new PactState(initialFailure, desired.identities())));
                     assertEquals("1", scalar(a, "SELECT count(*) FROM pg_user_mappings WHERE srvname='app_link'"));
-                    core.apply(desired);
+                    reconcile(core, desired);
                     assertEquals(mappingVersion, scalar(a, mappingVersionSql));
                     execute(a, "CREATE TABLE local_only(id integer)");
                     execute(a, "GRANT SELECT ON local_only TO " + role);
-                    core.reapply(desired);
+                    reconcile(core, desired);
                     assertEquals(mappingVersion, scalar(a, mappingVersionSql));
                     assertEquals("false", scalar(a, "SELECT has_table_privilege('" + role + "', 'local_only', 'SELECT')::text"));
                     assertEquals(secret.getMetadata().getResourceVersion(), kubernetesClient.secrets().inNamespace("default")
@@ -205,15 +195,12 @@ class PostgreSqlDblinkLiveIntegrationTest {
                         return cr;
                     });
                     PactState removed = provider.load();
-                    var failing = new HashSet<>(removed.accesses());
-                    failing.add(new Access("probe", new Resource(FAILING_BACKEND.id(), Map.of("name", "fault")), Map.of()));
-                    assertThrows(ApplyException.class, () -> core.apply(new PactState(failing, removed.identities())));
                     assertEquals(mappingVersion, scalar(a, mappingVersionSql));
                     try (var login = local.login(database, role, password)) {
                         assertEquals("1", scalar(login, "SELECT 1"));
                         assertEquals("42", throughLink(login, "documents"));
                     }
-                    core.apply(removed);
+                    reconcile(core, removed);
                     assertEquals("1", scalar(a, "SELECT count(*) FROM pg_user_mappings WHERE srvname='app_link'"));
                     assertEquals(mappingVersion, scalar(a, mappingVersionSql));
                     assertEquals("false", scalar(a, "SELECT has_table_privilege('" + role + "', 'local_only', 'SELECT')::text"));
@@ -229,14 +216,14 @@ class PostgreSqlDblinkLiveIntegrationTest {
                     var localDesired = new PactState(desired.accesses().stream()
                             .filter(access -> local.id().equals(access.resource().backendId()))
                             .collect(java.util.stream.Collectors.toSet()));
-                    try (var backend = local.backend()) {
-                        var transaction = backend.prepareTransaction(PactState.empty(), localDesired);
+                    try (var backend = new UnitSession(local.backend())) {
+                        backend.preview(localDesired);
                         try (var developerLogin = local.login(database, developer, developerPassword)) {
                             execute(developerLogin, "DROP USER MAPPING FOR " + role + " SERVER app_link");
                         }
                         execute(a, "DROP SERVER app_link");
                         execute(a, "CREATE SERVER app_link FOREIGN DATA WRAPPER dblink_fdw");
-                        transaction.apply();
+                        backend.apply(localDesired);
                         assertEquals("true", scalar(a, "SELECT has_server_privilege('" + role
                                 + "', 'app_link', 'USAGE')::text"));
                         assertEquals("0", scalar(a, "SELECT count(*) FROM pg_user_mappings WHERE srvname='app_link'"));
@@ -271,12 +258,13 @@ class PostgreSqlDblinkLiveIntegrationTest {
                 execute(localAdmin, "CREATE DATABASE " + database + (ownsLocalDatabase ? " OWNER " + app : ""));
                 execute(remoteAdmin, "CREATE DATABASE " + database);
                 try (var a = local.admin(database); var b = remote.admin(database);
-                     var core = new PactCore(List.of(local.backend(), remote.backend()))) {
+                     var first = local.backend(); var second = remote.backend()) {
+                var core = engine(first, second);
                     execute(a, "CREATE EXTENSION dblink");
                     execute(a, "REVOKE USAGE ON FOREIGN DATA WRAPPER dblink_fdw FROM PUBLIC");
                     execute(b, "CREATE TABLE public.documents AS SELECT 42 AS id");
                     String createServer = "CREATE SERVER app_link FOREIGN DATA WRAPPER dblink_fdw OPTIONS "
-                            + "(host 'db-b', dbname '" + database + "', options '-csearch_path=', use_scram_passthrough 'true')";
+                            + "(" + remote.serverAddress() + ", dbname '" + database + "', options '-csearch_path=', use_scram_passthrough 'true')";
                     try (var login = local.login(database, app, password)) {
                         assertEquals(Boolean.toString(ownsLocalDatabase), scalar(login,
                                 "SELECT (datdba = current_user::regrole)::text FROM pg_database "
@@ -298,7 +286,7 @@ class PostgreSqlDblinkLiveIntegrationTest {
                             access(app, remote.id(), Map.of("database", database, "schema", "public", "table", "documents"),
                                     Map.of("database", List.of("CONNECT"), "schema", List.of("USAGE"),
                                             "table", List.of("SELECT")))));
-                    core.apply(desired);
+                    reconcile(core, desired);
                     try (var login = local.login(database, app, password)) {
                         assertEquals("true", scalar(login,
                                 "SELECT has_foreign_data_wrapper_privilege('dblink_fdw', 'USAGE')::text"));
@@ -324,9 +312,9 @@ class PostgreSqlDblinkLiveIntegrationTest {
                     var withServerUsage = new HashSet<>(desired.accesses());
                     withServerUsage.add(access(app, local.id(), Map.of("database", database, "foreignServer", "app_link"),
                             Map.of("foreignServer", List.of("USAGE"))));
-                    core.apply(new PactState(withServerUsage));
-                    core.apply(desired);
-                    core.reapply(desired);
+                    reconcile(core, new PactState(withServerUsage));
+                    reconcile(core, desired);
+                    reconcile(core, desired);
                     assertEquals(app + ":default", scalar(a, serverState));
                     assertEquals(mapping, scalar(a, mappingState));
                     try (var login = local.login(database, app, password)) {
@@ -351,6 +339,12 @@ class PostgreSqlDblinkLiveIntegrationTest {
     }
 
     private record Cluster(String id, String portVariable, String defaultPort) {
+        String serverAddress() {
+            if (!Boolean.getBoolean("pact.dblink.loopback")) return "host 'db-b'";
+            int port = Integer.parseInt(System.getenv(portVariable));
+            return "host '127.0.0.1', port '" + port + "'";
+        }
+
         String url(String database) {
             int port = Integer.parseInt(System.getenv().getOrDefault(portVariable, defaultPort));
             return "jdbc:postgresql://127.0.0.1:" + port + "/" + database;
@@ -359,9 +353,9 @@ class PostgreSqlDblinkLiveIntegrationTest {
         Connection login(String database, String user, String password) throws SQLException {
             return DriverManager.getConnection(url(database), user, password);
         }
-        Backend backend() {
-            return new PostgreSqlBackendFactory().create(id, Map.of("jdbc-url", url("postgres"),
-                    "username", "postgres", "password", ADMIN_PASSWORD));
+        PostgreSqlUnits backend() {
+            return new PostgreSqlUnits(id, new io.github.pactproject.postgresql.client.JdbcPostgreSqlClient(
+                    new PostgreSqlConfig(url("postgres"), "postgres", ADMIN_PASSWORD)));
         }
     }
 
@@ -379,5 +373,14 @@ class PostgreSqlDblinkLiveIntegrationTest {
     private static String throughLink(Connection connection, String table) throws SQLException {
         return scalar(connection, "SELECT id FROM public.dblink('app_link', 'SELECT id FROM public."
                 + table + "') AS result(id integer)");
+    }
+    private static UnitEngine engine(PostgreSqlUnits first, PostgreSqlUnits second) {
+        return new UnitEngine("dblink", new io.github.pactproject.core.InMemoryUnitStore(),
+                List.of(first, second), Set.of(first.id(), second.id()));
+    }
+
+    private static void reconcile(UnitEngine engine, PactState state) throws Exception {
+        var result = engine.reconcile(io.github.pactproject.api.UnitStateProvider.Snapshot.of(state, "dblink"), () -> {});
+        assertTrue(result.failed().isEmpty(), result.toString());
     }
 }

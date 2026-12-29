@@ -3,6 +3,10 @@ package io.github.pactproject.elasticsearch.api;
 import com.fasterxml.jackson.databind.JsonNode;
 
 public interface ElasticsearchClient extends AutoCloseable {
+    default String clusterUuid() throws ElasticsearchClientException {
+        throw new ElasticsearchClientException("Cannot verify Elasticsearch cluster");
+    }
+
     ElasticsearchPrivileges getPrivileges() throws ElasticsearchClientException;
 
     @Override default void close() throws ElasticsearchClientException { }

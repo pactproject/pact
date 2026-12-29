@@ -37,20 +37,20 @@ public final class DataAccessCompiler
         return compile(dataAccessSpecs, Set.of());
     }
 
+    /** Check routing before expansion, including resources with no users or targets. */
+    public PactState compileUnits(Map<String, ?> spec, Set<String> backendIds, Set<String> resourceScopeBackends) {
+        if (spec.get("resources") instanceof List<?> resources) {
+            for (var item : resources) {
+                if (item instanceof Map<?, ?> resource && !backendIds.contains(findBackendId(resource))) {
+                    throw invalid("Unknown DataAccess backend ID");
+                }
+            }
+        }
+        return compile(List.of(spec), resourceScopeBackends);
+    }
+
     public PactState compile(Iterable<? extends Map<String, ?>> dataAccessSpecs,
             Set<String> currentSourceBackends)
-    {
-        return compile(dataAccessSpecs, currentSourceBackends, true);
-    }
-
-    public PactState compileAppliedSnapshot(Map<String, ?> spec, Set<String> currentSourceBackends)
-    {
-        // Legacy snapshots predate string-only validation for current-source targets.
-        return compile(List.of(spec), currentSourceBackends, false);
-    }
-
-    private PactState compile(Iterable<? extends Map<String, ?>> dataAccessSpecs,
-            Set<String> currentSourceBackends, boolean validateTargetTypes)
     {
         Set<Access> accesses = new HashSet<>();
         Set<Identity> identities = new HashSet<>();
@@ -58,7 +58,7 @@ public final class DataAccessCompiler
 
         for (Map<String, ?> spec : dataAccessSpecs) {
             accesses.addAll(
-                    compileDataAccess(spec, currentSourceBackends, scopes, validateTargetTypes)
+                    compileDataAccess(spec, currentSourceBackends, scopes)
             );
             identities.addAll(compileIdentities(spec.get("identities")));
         }
@@ -231,8 +231,7 @@ public final class DataAccessCompiler
     }
 
     private Set<Access> compileDataAccess(
-            Map<String, ?> spec, Set<String> currentSourceBackends, Set<Resource> scopes,
-            boolean validateTargetTypes)
+            Map<String, ?> spec, Set<String> currentSourceBackends, Set<Resource> scopes)
     {
         Object resourcesValue = spec.get("resources");
 
@@ -252,7 +251,7 @@ public final class DataAccessCompiler
             }
 
             accesses.addAll(
-                    compileResource(resource, currentSourceBackends, scopes, validateTargetTypes)
+                    compileResource(resource, currentSourceBackends, scopes)
             );
         }
 
@@ -260,8 +259,7 @@ public final class DataAccessCompiler
     }
 
     private Set<Access> compileResource(
-            Map<?, ?> resource, Set<String> currentSourceBackends, Set<Resource> scopes,
-            boolean validateTargetTypes)
+            Map<?, ?> resource, Set<String> currentSourceBackends, Set<Resource> scopes)
     {
         Object accessValue = resource.get(ACCESS_FIELD);
 
@@ -298,7 +296,7 @@ public final class DataAccessCompiler
             }
         }
         else {
-            targets = parseTarget(resource.get(backendId), currentSource && validateTargetTypes);
+            targets = parseTarget(resource.get(backendId), currentSource);
         }
 
         Set<Access> result = new HashSet<>();

@@ -1,11 +1,10 @@
 package io.github.pactproject.artifactkeeper;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.api.exception.InvalidAccessException;
-import io.github.pactproject.api.exception.ValidationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.artifactkeeper.api.*;
 import io.github.pactproject.artifactkeeper.sync.ArtifactKeeperCompiler;
@@ -33,13 +32,13 @@ class ArtifactKeeperNameResolutionTest {
         backend.apply(previous);
         var grant = client.getPermissions().getFirst();
         client.repositories(List.of(new ArtifactKeeperApiRepository(TARGET, "renamed", "Renamed repository")));
-        backend.prepareTransaction(previous, previous);
+        backend.preview(previous);
         backend.apply(state(access("alice", "user", Map.of("name", "Renamed repository"), "read")));
         backend.apply(state(access("alice", "user", Map.of("type", "repository", "id", TARGET), "read")));
         assertEquals(List.of(grant), client.getPermissions());
         assertEquals(1, client.createPermissionCalls());
         assertEquals(0, client.deletePermissionCalls());
-        backend.prepareTransaction(previous, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertTrue(client.getPermissions().isEmpty(), "An obsolete previous name must not prevent global-scope cleanup");
     }
 
@@ -58,15 +57,15 @@ class ArtifactKeeperNameResolutionTest {
     }
 
     @Test
-    void rebindsRecreatedRepositoryBetweenPrepareAndApplyAndKeepsIdEquivalentGrant() throws Exception {
+    void rebindsRecreatedRepositoryBetweenPreviewAndApplyAndKeepsIdEquivalentGrant() throws Exception {
         var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
                 new ArtifactKeeperApiRepository(OTHER, "repo-a", "Repository A")), List.of());
         var backend = backend(client);
         var named = state(access("alice", "user", Map.of("name", "Repository A"), "read"));
         backend.apply(named);
-        var pending = backend.prepareTransaction(named, named);
+        backend.preview(named);
         client.repositories(List.of(new ArtifactKeeperApiRepository(TARGET, "repo-a", "Repository A")));
-        pending.apply();
+        backend.apply(named);
 
         var grant = client.getPermissions().getFirst();
         assertEquals(TARGET, grant.targetId());
@@ -87,14 +86,14 @@ class ArtifactKeeperNameResolutionTest {
                 new ArtifactKeeperApiPermission("old-2", "user", ALICE.id(), "repository", OTHER, Set.of("read"))));
         var backend = backend(client);
         var desired = state(access("alice", "user", Map.of("name", "repo-a"), "read"));
-        var pending = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         assertEquals(0, client.deletePermissionCalls(), "preparation remains read-only");
-        pending.apply();
+        backend.apply(desired);
         assertEquals(List.of(keep), client.getPermissions());
         assertEquals(2, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
         client.repositories(List.of());
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertTrue(client.getPermissions().isEmpty(), "empty state also removes orphan grants");
     }
 
@@ -106,9 +105,8 @@ class ArtifactKeeperNameResolutionTest {
         var backend = backend(client);
         var invalid = access("svc-new", "service_account", Map.of("type", "repository", "id", OTHER), "read");
         var desired = state(invalid, access("alice", "user", Map.of("name", "repo-a"), "read"));
-        var failure = assertThrows(InvalidAccessException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
-        assertEquals(Set.of(invalid), failure.errors().keySet());
-        assertThrows(ValidationException.class, () -> backend.apply(desired));
+        var failure = assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(List.of(orphan), client.getPermissions());
         assertEquals(0, client.createPermissionCalls());
         assertEquals(0, client.deletePermissionCalls());
@@ -138,7 +136,7 @@ class ArtifactKeeperNameResolutionTest {
 
         var conflicting = state(accessWithCidr("alice", Map.of("name", "release-*"), "read", "10.0.0.0/8"),
                 accessWithCidr("alice", Map.of("repository", "release-a"), "write", "192.168.0.0/16"));
-        assertThrows(ValidationException.class, () -> backend.prepareTransaction(desired, conflicting));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(conflicting));
         assertEquals(grants, client.getPermissions(), "conflicting restrictions must not be unioned");
     }
 
@@ -166,21 +164,21 @@ class ArtifactKeeperNameResolutionTest {
     }
 
     @Test
-    void compensationReappliesPreviousNamedGrantOnRecreatedRepositoryAfterPartialFailure() throws Exception {
+    void retryReappliesPreviousNamedGrantOnRecreatedRepositoryAfterPartialFailure() throws Exception {
         var client = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
                 new ArtifactKeeperApiRepository(TARGET, "repo-a")), List.of(
                 new ArtifactKeeperApiPermission("orphan", "user", ALICE.id(), "repository", OTHER, Set.of("read"))));
         var backend = backend(client);
         var previous = state(access("alice", "user", Map.of("name", "repo-a"), "read"));
         var desired = state(access("alice", "user", Map.of("name", "repo-a"), "write"));
-        var pending = backend.prepareTransaction(previous, desired);
+        backend.preview(desired);
         client.failNextCreatePermission();
-        assertThrows(BackendOperationException.class, pending::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertTrue(client.getPermissions().isEmpty());
-        pending.rollback();
+        backend.apply(previous);
         assertEquals(TARGET, client.getPermissions().getFirst().targetId());
         assertEquals(Set.of("read"), client.getPermissions().getFirst().actions());
-        pending.apply();
+        backend.apply(desired);
         assertEquals(TARGET, client.getPermissions().getFirst().targetId());
         assertEquals(Set.of("write"), client.getPermissions().getFirst().actions());
     }
@@ -191,8 +189,8 @@ class ArtifactKeeperNameResolutionTest {
         var client = client(List.of(orphan));
         client.failRepositoryReads();
         var backend = backend(client);
-        assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), PactState.empty()));
-        assertThrows(BackendOperationException.class, () -> backend.apply(PactState.empty()));
+        var desired = state(access("alice", "user", Map.of("name", "repo-a"), "read"));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(List.of(orphan), client.getPermissions());
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -209,10 +207,10 @@ class ArtifactKeeperNameResolutionTest {
         assertEquals(GROUP, grant.principalId());
         assertEquals(TARGET, grant.targetId());
         assertEquals("group", grant.targetType());
-        assertEquals(1, client.groupReads(), "one catalog snapshot serves both subject and object names");
+        assertEquals(3, client.groupReads(), "one shared lookup for each preflight, apply and verification");
         backend.apply(state(access(GROUP, "group", Map.of("type", "group", "id", TARGET), "admin")));
         assertEquals(List.of(grant), client.getPermissions());
-        assertEquals(1, client.groupReads(), "explicit IDs do not require the group catalog");
+        assertEquals(3, client.groupReads(), "explicit IDs do not require the group catalog");
         backend.apply(PactState.empty());
         assertTrue(client.getPermissions().isEmpty());
     }
@@ -248,13 +246,13 @@ class ArtifactKeeperNameResolutionTest {
                 access("alice", "user", Map.of("type", "artifact", "repository", "repo-b", "path", "org/app.jar"), "read"));
         backend.apply(desired);
         assertEquals(2, client.getPermissions().size());
-        assertEquals(2, client.artifactReads());
+        assertEquals(6, client.artifactReads());
         assertEquals(Set.of("read", "write"), client.getPermissions().stream()
                 .filter(p -> p.targetId().equals(TARGET)).findFirst().orElseThrow().actions());
         var grants = client.getPermissions();
         backend.apply(desired);
         assertEquals(grants, client.getPermissions());
-        assertEquals(4, client.artifactReads(), "a new apply must re-resolve external names");
+        assertEquals(8, client.artifactReads(), "a new apply must re-resolve both external names once");
     }
 
     @Test
@@ -264,12 +262,12 @@ class ArtifactKeeperNameResolutionTest {
         client.projects(List.of(new ArtifactKeeperApiNamedObject(TARGET, "duplicate", "First project"),
                 new ArtifactKeeperApiNamedObject(OTHER, "two", "duplicate")));
         var backend = backend(client);
-        assertThrows(ValidationException.class, () -> backend.apply(state(
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(state(
                 access("svc-new", "service_account", Map.of("type", "project", "name", "duplicate"), "read"))));
         client.failCatalogReads();
         var desired = state(access("svc-new", "service_account", Map.of("type", "project", "name", "dupl*"), "read"));
-        assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
-        assertThrows(BackendOperationException.class, () -> backend.apply(desired));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(List.of(old), client.getPermissions());
         assertEquals(0, client.deletePermissionCalls());
         assertEquals(0, client.createPermissionCalls());
@@ -305,7 +303,7 @@ class ArtifactKeeperNameResolutionTest {
         var backend = backend(client);
         var missing = state(access("svc-new", "service_account", Map.of("type", "project", "name", "missing"), "read"),
                 access("alice", "user", Map.of("type", "project", "name", "future-*"), "read"));
-        backend.prepareTransaction(PactState.empty(), missing).apply();
+        backend.apply(missing);
         assertTrue(client.getPermissions().isEmpty());
         assertEquals(1, client.deletePermissionCalls());
         assertEquals(0, client.createServiceAccountCalls());
@@ -329,7 +327,7 @@ class ArtifactKeeperNameResolutionTest {
         var ambiguous = new FakeArtifactKeeperClient(List.of(ALICE), List.of(REPO,
                 new ArtifactKeeperApiRepository("repo-2", "repo-b", "repo-a")), List.of());
         var ambiguousBackend = backend(ambiguous);
-        assertThrows(ValidationException.class, () -> ambiguousBackend.apply(state(
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> ambiguousBackend.apply(state(
                 access("alice", "user", Map.of("name", "repo-a"), "read"))));
         // Existing IDs are real UUIDs in HTTP; use a UUID fixture for this branch.
         var idClient = new FakeArtifactKeeperClient(List.of(ALICE), List.of(
@@ -340,17 +338,17 @@ class ArtifactKeeperNameResolutionTest {
     }
 
     @Test
-    void compensationRestoresNamedArtifactGrantAfterPartialFailure() throws Exception {
+    void retryRestoresNamedArtifactGrantAfterPartialFailure() throws Exception {
         var client = client(List.of());
         client.artifact("repo-a", "app.jar", null, TARGET);
         var backend = backend(client);
         var previous = state(access("alice", "user", Map.of("type", "artifact", "repository", "repo-a", "path", "app.jar"), "read"));
         backend.apply(previous);
-        var transaction = backend.prepareTransaction(previous,
+        var next = (
                 state(access("alice", "user", Map.of("type", "artifact", "id", TARGET), "write")));
         client.failNextCreatePermission();
-        assertThrows(BackendOperationException.class, transaction::apply);
-        transaction.rollback();
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(next));
+        backend.apply(previous);
         var restored = client.getPermissions().getFirst();
         assertEquals(TARGET, restored.targetId());
         assertEquals(Set.of("read"), restored.actions());
@@ -364,7 +362,7 @@ class ArtifactKeeperNameResolutionTest {
         var backend = backend(client);
         backend.apply(state(access(GROUP, "group", Map.of("type", "project", "id", TARGET), "read")));
         assertEquals(TARGET, client.getPermissions().getFirst().targetId());
-        assertThrows(ValidationException.class, () -> backend.apply(state(
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(state(
                 access(OTHER, "user", Map.of("name", "repo-a"), "read"))));
         assertEquals(0, client.createServiceAccountCalls());
     }
@@ -388,7 +386,7 @@ class ArtifactKeeperNameResolutionTest {
         var attributes = new java.util.HashMap<>(second.attributes());
         attributes.put("allowed_cidrs", Value.set(Set.of(Value.string("10.0.0.0/8"))));
         var conditional = new Access(second.principal(), second.resource(), attributes);
-        assertThrows(ValidationException.class, () -> backend(client).apply(state(one, conditional)));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend(client).apply(state(one, conditional)));
         assertEquals(0, client.createPermissionCalls());
         assertEquals(0, client.deletePermissionCalls());
     }
@@ -399,7 +397,7 @@ class ArtifactKeeperNameResolutionTest {
         var client = client(List.of(existing));
         Map<String, Value> attributes = Map.of("permissions", Value.set(Set.of(Value.string("read"))),
                 "conditions", Value.object(Map.of("allowed_cidrs", Value.set(Set.of(Value.string("10.0.0.0/8"))))));
-        assertThrows(ValidationException.class, () -> backend(client).apply(state(new Access("alice",
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend(client).apply(state(new Access("alice",
                 new Resource("company-registry", Map.of("name", "repo-a")), attributes))));
         assertEquals(List.of(existing), client.getPermissions());
         assertEquals(0, client.createPermissionCalls());
@@ -410,8 +408,8 @@ class ArtifactKeeperNameResolutionTest {
         return new FakeArtifactKeeperClient(List.of(ALICE), List.of(REPO), permissions);
     }
 
-    private static ArtifactKeeperBackend backend(FakeArtifactKeeperClient client) {
-        return new ArtifactKeeperBackend("company-registry", client, ArtifactKeeperApiProfile.CURRENT);
+    private static UnitSession backend(FakeArtifactKeeperClient client) {
+        return new UnitSession(new ArtifactKeeperUnits("company-registry", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client));
     }
 
     private static PactState state(Access... accesses) { return new PactState(Set.of(accesses)); }

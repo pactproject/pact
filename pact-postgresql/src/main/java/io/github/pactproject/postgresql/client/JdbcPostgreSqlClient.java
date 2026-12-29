@@ -4,25 +4,18 @@ import io.github.pactproject.postgresql.PostgreSqlConfig;
 import io.github.pactproject.postgresql.PostgreSqlReconciliationMode;
 import io.github.pactproject.postgresql.api.PostgreSqlClient;
 import io.github.pactproject.postgresql.api.PostgreSqlClientException;
-import io.github.pactproject.postgresql.api.ForeignServerWriteProgress;
 import io.github.pactproject.api.Identity;
-import io.github.pactproject.api.WriteScopeVerifier;
-import io.github.pactproject.api.exception.BackendException;
 import io.github.pactproject.postgresql.compile.PostgreSqlPolicy;
 import io.github.pactproject.postgresql.api.PostgreSqlDatabaseDependencyException;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeOverride;
+import io.github.pactproject.postgresql.model.DefaultBinding;
 import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeType;
 import io.github.pactproject.postgresql.model.Grant;
-import io.github.pactproject.postgresql.model.Ownership;
+import io.github.pactproject.postgresql.policy.AclPolicy;
 import io.github.pactproject.postgresql.model.GrantLevel;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.RoutineSignature;
 import io.github.pactproject.postgresql.model.Privilege;
-import io.github.pactproject.postgresql.model.ForeignDataWrapperScope;
-import io.github.pactproject.postgresql.model.ForeignServerScope;
-import io.github.pactproject.postgresql.sync.GrantDiff;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -162,31 +155,6 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
             LEFT JOIN pg_catalog.pg_roles AS grantor ON grantor.oid = acl.grantor
             WHERE p.prokind = 'p' AND\s""" + USER_SCHEMA;
 
-    private static final String LIST_SCHEMAS =
-            "SELECT n.nspname FROM pg_catalog.pg_namespace AS n WHERE "
-                    + USER_SCHEMA;
-    private static final String LIST_TABLES =
-            "SELECT c.relname, owner.rolname "
-                    + "FROM pg_catalog.pg_class AS c "
-                    + "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-                    + "JOIN pg_catalog.pg_roles AS owner ON owner.oid = c.relowner "
-                    + "WHERE n.nspname = ? AND " + RELATION_KINDS;
-    private static final String LIST_SEQUENCES =
-            "SELECT c.relname, owner.rolname "
-                    + "FROM pg_catalog.pg_class AS c "
-                    + "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-                    + "JOIN pg_catalog.pg_roles AS owner ON owner.oid = c.relowner "
-                    + "WHERE n.nspname = ? AND c.relkind = 'S'";
-    private static final String LIST_ROUTINES = """
-            SELECT p.proname,
-                   pg_catalog.oidvectortypes(p.proargtypes),
-                   p.prokind,
-                   owner.rolname
-            FROM pg_catalog.pg_proc AS p
-            JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
-            JOIN pg_catalog.pg_roles AS owner ON owner.oid = p.proowner
-            WHERE n.nspname = ? AND p.prokind IN ('f', 'a', 'w', 'p')
-            """;
     private static final String DEFAULT_PRIVILEGE_ACL = """
             SELECT CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE grantee.rolname END,
                    acl.privilege_type, acl.is_grantable, grantor.rolname,
@@ -207,6 +175,46 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         this.config = config;
     }
 
+    private static Set<DefaultBinding> bindDefaults(Connection connection, String database,
+                                                   Set<DefaultPrivilegeScope> scopes) throws SQLException {
+        if (scopes.isEmpty()) return Set.of();
+        Set<DefaultBinding> bindings = new HashSet<>();
+        try (var query = connection.prepareStatement("""
+                SELECT n.oid, r.oid FROM pg_catalog.pg_namespace n CROSS JOIN pg_catalog.pg_roles r
+                WHERE n.nspname = ? AND r.rolname = ?
+                """)) {
+            for (var scope : scopes) {
+                if (!database.equals(scope.database())) throw new SQLException("Default privilege database changed");
+                query.setString(1, scope.schema());
+                query.setString(2, scope.creator());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw new SQLException("Missing default privilege schema or creator");
+                    bindings.add(new DefaultBinding(scope, JdbcPolicyCatalog.oid(rows, 1), JdbcPolicyCatalog.oid(rows, 2)));
+                    if (rows.next()) throw new SQLException("Ambiguous default privilege binding");
+                }
+            }
+        }
+        return Set.copyOf(bindings);
+    }
+
+    private record DefaultPlan(Set<DefaultBinding> active, Set<DefaultBinding> recovery, List<String> sql) {}
+
+    private DefaultPlan planDefaults(Connection connection, String database, JdbcPolicyCatalog.NativeDefaults desired,
+                                     Set<DefaultBinding> previous) throws SQLException {
+        var scopes = new HashSet<>(desired.scopes());
+        previous.forEach(binding -> scopes.add(binding.scope()));
+        if (scopes.isEmpty()) return new DefaultPlan(Set.of(), Set.of(), List.of());
+
+        var recovery = bindDefaults(connection, database, scopes);
+        if (!recovery.containsAll(previous)) {
+            throw new SQLException("PostgreSQL default privilege bindings changed");
+        }
+        var active = recovery.stream().filter(binding -> desired.scopes().contains(binding.scope()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var actual = loadAclDefaultPrivileges(connection, scopes);
+        return new DefaultPlan(active, recovery, JdbcPolicySql.defaults(desired.grants(), actual));
+    }
+
     @Override
     public Map<String, PostgreSqlDatabasePlan> planPolicy(PostgreSqlPolicy policy, Set<Identity> identities)
             throws PostgreSqlClientException {
@@ -219,9 +227,23 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         return inspectPolicy(policy, previous, identities, true);
     }
 
+    @Override public PostgreSqlDatabasePlan previewDatabase(String database, List<PostgreSqlPolicy.Rule> rules,
+            String scope, Set<String> ensured, Set<DefaultBinding> previous) throws PostgreSqlClientException {
+        try (Connection connection = connect(database)) {
+            int version = beginPolicyTransaction(connection, true);
+            verifyDatabaseScope(connection, database, scope);
+            var plan = directPlan(connection, database, rules, version, previous, ensured);
+            String reason = plan.acl().uncertain()
+                    ? "Native ownership transfer or cascading revoke requires another ACL comparison" : null;
+            return new PostgreSqlDatabasePlan(scope, Map.of(), Set.of(), Set.of(), Set.of(),
+                    plan.commands(), reason, plan.empty());
+        } catch (SQLException | RuntimeException e) {
+            throw new PostgreSqlDatabaseDependencyException(database, "Failed to preview PostgreSQL policy", e);
+        }
+    }
+
     private PolicyPreview inspectPolicy(PostgreSqlPolicy policy, Set<Identity> previous,
-            Set<Identity> identities, boolean preview)
-            throws PostgreSqlClientException {
+            Set<Identity> identities, boolean preview) throws PostgreSqlClientException {
         if (policy.databases().isEmpty() && identities.isEmpty()) return new PolicyPreview(Map.of(), Map.of(), List.of());
         Set<String> ensured = identities.stream().filter(Identity::ensure).map(Identity::principal)
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
@@ -264,21 +286,22 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                 int version = beginPolicyTransaction(connection, true);
                 verifyDatabaseScope(connection, database, scope.get(database));
                 var rules = policy.databases().get(database);
-                validateRuleRoles(connection, rules, ensured);
-                JdbcPolicyCatalog catalog = new JdbcPolicyCatalog(connection, database, rules);
-                var desired = catalog.materialize(version);
-                var ownership = JdbcOwnership.resolve(connection, database, desired.ownerships(), ensured);
+                var resolved = resolvePolicy(connection, database, version, rules, ensured);
+                var catalog = resolved.catalog();
+                var desired = resolved.desired();
+                var ownership = resolved.ownership();
+                var defaults = planDefaults(connection, database, desired.defaults(), Set.of()).sql();
                 Set<AclGrant> acl = loadAclGrants(connection, database);
                 var owners = new java.util.HashMap<GrantTarget, String>();
                 catalog.objects().forEach((target, row) -> owners.put(target, row.owner()));
                 if (preview && incomplete.isEmpty()) {
                     var sql = JdbcPolicySql.plan(connection, catalog, desired, ownership, acl);
                     plans.put(database, new PostgreSqlDatabasePlan(scope.get(database), owners, acl,
-                            desired.grants(), desired.ownerships(), sql.statements(), sql.incompleteReason()));
+                            desired.grants(), desired.ownerships(), sql.statements(defaults), sql.incompleteReason()));
                 } else {
                     boolean unchanged = catalog.projectOwners(desired.ownerships()).entrySet().stream()
                             .allMatch(entry -> entry.getValue().equals(owners.get(entry.getKey())))
-                            && JdbcPolicySql.aclMatches(desired.grants(), acl);
+                            && defaults.isEmpty() && AclPolicy.compare(desired.grants(), acl).matches();
                     plans.put(database, new PostgreSqlDatabasePlan(scope.get(database), owners, acl,
                             desired.grants(), desired.ownerships(), List.of(), null, unchanged));
                 }
@@ -290,63 +313,120 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         return new PolicyPreview(plans, logins, incomplete);
     }
 
+    private record DirectPlan(JdbcAclDiff diff, JdbcAclDiff.Delta acl, JdbcPolicyCatalog.NativeDefaults nativeDefaults,
+                              DefaultPlan defaults, List<String> ownership, JdbcPolicyCatalog catalog,
+                              Map<GrantTarget, String> expectedOwners) {
+        boolean empty() {
+            return ownership.isEmpty() && acl.empty() && defaults.sql().isEmpty();
+        }
+
+        List<String> commands() {
+            if (empty()) return List.of();
+            var sql = new ArrayList<String>();
+            sql.add(POLICY_SEARCH_PATH);
+            sql.addAll(ownership);
+            sql.addAll(acl.revokes());
+            sql.addAll(acl.grants());
+            sql.addAll(defaults.sql());
+            return List.copyOf(sql);
+        }
+    }
+
+    private DirectPlan directPlan(Connection connection, String database, List<PostgreSqlPolicy.Rule> rules,
+            int version, Set<DefaultBinding> previous, Set<String> ensured) throws SQLException {
+        validateRuleRoles(connection, rules, ensured);
+        JdbcPolicyCatalog catalog = null;
+        JdbcPolicyCatalog.NativeDefaults nativeDefaults;
+        List<String> ownership = List.of();
+        Map<GrantTarget, String> expectedOwners = Map.of();
+        var changes = new ArrayList<JdbcAclDiff.OwnerChange>();
+        if (rules.stream().anyMatch(rule -> !rule.ownership().isEmpty())) {
+            catalog = new JdbcPolicyCatalog(connection, database, rules);
+            var policy = catalog.ownerPolicy(version);
+            nativeDefaults = policy.defaults();
+            ownership = JdbcPolicySql.ownershipCommands(catalog,
+                    JdbcOwnership.resolve(connection, database, policy.assignments(), ensured));
+            var objects = catalog.objects();
+            expectedOwners = policy.changes();
+            expectedOwners.forEach((target, role) -> {
+                // SQL joins columns to the containing table's OID.
+                if (target.level() != GrantLevel.COLUMN) {
+                    changes.add(new JdbcAclDiff.OwnerChange(target.level(), objects.get(target).oid(), role));
+                }
+            });
+        } else {
+            nativeDefaults = JdbcPolicyCatalog.schemaDefaults(connection, database, rules, version);
+        }
+        var defaults = planDefaults(connection, database, nativeDefaults, previous);
+        var diff = new JdbcAclDiff(rules, nativeDefaults);
+        var acl = diff.compare(connection, database, changes);
+        return new DirectPlan(diff, acl, nativeDefaults, defaults, ownership, catalog, expectedOwners);
+    }
+
+    private void executeDirect(Connection connection, String database, List<PostgreSqlPolicy.Rule> rules,
+                               int version, DirectPlan plan) throws SQLException {
+        if (plan.empty()) return;
+        var acl = plan.acl();
+        if (!plan.ownership().isEmpty()) {
+            executeSql(connection, database, plan.ownership());
+            var after = new JdbcPolicyCatalog(connection, database, rules);
+            verifyCatalogIdentities(plan.catalog(), after);
+            var policy = after.ownerPolicy(version);
+            var objects = after.objects();
+            if (plan.expectedOwners().entrySet().stream().anyMatch(e -> !e.getValue().equals(objects.get(e.getKey()).owner()))
+                    || !policy.changes().isEmpty() || !policy.defaults().equals(plan.nativeDefaults())) {
+                throw new SQLException("PostgreSQL ownership verification failed");
+            }
+            acl = plan.diff().compare(connection, database, List.of());
+        }
+        if (!acl.revokes().isEmpty()) {
+            executeSql(connection, database, acl.revokes());
+            // CASCADE can remove desired grants, including column grants on a revoked table.
+            if (acl.uncertain()) acl = plan.diff().compare(connection, database, List.of());
+        }
+        executeSql(connection, database, acl.grants());
+        executeSql(connection, database, plan.defaults().sql());
+        if (!plan.diff().compare(connection, database, List.of()).empty()
+                || !planDefaults(connection, database, plan.nativeDefaults(), plan.defaults().recovery()).sql().isEmpty()) {
+            throw new SQLException("PostgreSQL ACL verification failed");
+        }
+        if (plan.catalog() != null) {
+            verifyCatalogIdentities(plan.catalog(), new JdbcPolicyCatalog(connection, database, rules));
+        }
+    }
+
+    private record ResolvedPolicy(JdbcPolicyCatalog catalog, JdbcPolicyCatalog.Materialized desired,
+                                  List<JdbcOwnership.Resolved> ownership) {}
+
+    private ResolvedPolicy resolvePolicy(Connection connection, String database, int version,
+                                         List<PostgreSqlPolicy.Rule> rules, Set<String> ensured) throws SQLException {
+        validateRuleRoles(connection, rules, ensured);
+        var catalog = new JdbcPolicyCatalog(connection, database, rules);
+        var desired = catalog.materialize(version);
+        var ownership = JdbcOwnership.resolve(connection, database, desired.ownerships(), ensured);
+        return new ResolvedPolicy(catalog, desired, ownership);
+    }
+
     @Override
-    public void synchronizePolicyDatabase(String database, List<PostgreSqlPolicy.Rule> rules, String physicalScope,
-            WriteScopeVerifier verifier) throws PostgreSqlClientException, BackendException {
+    public Set<DefaultBinding> applyDatabase(String database, List<PostgreSqlPolicy.Rule> rules, String physicalScope,
+            Set<DefaultBinding> previous, DatabaseStart<io.github.pactproject.spi.BackendException> start)
+            throws PostgreSqlClientException, io.github.pactproject.spi.BackendException {
         try (Connection connection = connect(database)) {
             int version = beginPolicyTransaction(connection, false);
             verifyDatabaseScope(connection, database, physicalScope);
             try {
                 acquireDatabaseWriteLock(connection);
-                validateRuleRoles(connection, rules, Set.of());
-                JdbcPolicyCatalog before = new JdbcPolicyCatalog(connection, database, rules);
-                var desired = before.materialize(version);
-                var ownership = JdbcOwnership.resolve(connection, database, desired.ownerships(), Set.of());
-                var sql = JdbcPolicySql.plan(connection, before, desired, ownership, loadAclGrants(connection, database));
-                // A complete, empty plan proves that owners and the full authoritative
-                // direct ACL (including grant options and built-in ACL entries) already
-                // match. Reuse that proof instead of repeating catalog and ACL reads.
-                // The transaction advisory lock serializes PACT writers for this database;
-                // external writers remain subject to PostgreSQL transaction isolation.
-                if (sql.incompleteReason() == null && sql.ownership().isEmpty()
-                        && sql.revocations().isEmpty() && sql.additions().isEmpty()) {
-                    connection.commit();
-                    return;
-                }
-                verifier.verify();
-                if (sql.incompleteReason() == null) executeSql(connection, database, sql.ownership());
-                else JdbcOwnership.apply(connection, database, desired.ownerships());
-                JdbcPolicyCatalog after = new JdbcPolicyCatalog(connection, database, rules);
-                var verified = after.materialize(version);
-                verifyCatalogIdentities(before, after);
-                if (!verified.equals(desired)) {
-                    throw new SQLException("PostgreSQL owner or selector policy changed during reconciliation");
-                }
-                if (sql.incompleteReason() == null) {
-                    var actual = after.objects();
-                    if (sql.ownersAfterOwnership().entrySet().stream().anyMatch(entry ->
-                            !entry.getValue().equals(actual.get(entry.getKey()).owner()))) {
-                        throw new SQLException("PostgreSQL did not apply the planned owners");
-                    }
-                    if (sql.aclAfterOwnership().equals(loadAclGrants(connection, database))) {
-                        executeSql(connection, database, sql.revocations());
-                        Set<Grant> remaining = authoritativeGrants(loadAclGrants(connection, database), verified.grants());
-                        var additions = remaining.equals(sql.grantsAfterRevocations()) ? sql.additions()
-                                : grantCommands(verified.grants(), remaining);
-                        executeSql(connection, database, additions);
-                        verifyAuthoritativeAcl(connection, database, verified.grants());
-                    } else {
-                        synchronizeAuthoritativeDatabase(connection, database, verified.grants());
-                    }
-                } else {
-                    synchronizeAuthoritativeDatabase(connection, database, verified.grants());
-                }
-                verifyCatalogIdentities(after, new JdbcPolicyCatalog(connection, database, rules));
+                var plan = directPlan(connection, database, rules, version, previous, Set.of());
+                start.begin(plan.defaults().recovery());
+                executeDirect(connection, database, rules, version, plan);
                 connection.commit();
-            } catch (BackendException | SQLException | RuntimeException e) {
+                return plan.defaults().active();
+            } catch (Exception e) {
                 rollback(connection, e);
                 throw e;
             }
+        } catch (JdbcReferences.MissingRole missing) {
+            throw new PostgreSqlClientException.MissingRole(missing.role);
         } catch (SQLException | RuntimeException e) {
             throw new PostgreSqlDatabaseDependencyException(database,
                     "Failed to synchronize PostgreSQL policy in database '" + database + "'", e);
@@ -372,6 +452,7 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         for (var rule : rules) {
             if (!"PUBLIC".equals(rule.principal())) referenced.add(rule.principal());
             if (rule.owner() != null) referenced.add(rule.owner());
+            if (rule.defaults() != null && rule.defaults().creator() != null) referenced.add(rule.defaults().creator());
             if (!rule.ownership().isEmpty() && config.username().equals(rule.principal())) {
                 throw new SQLException("PostgreSQL JDBC login is protected from ownership management");
             }
@@ -397,6 +478,26 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
             int version = rows.getInt(1);
             if (version < 160000 || rows.next()) throw new SQLException("PostgreSQL object policies require PostgreSQL 16 or later");
             return version;
+        }
+    }
+
+    @Override
+    public Map<String, String> databaseBindings(Set<String> names) throws PostgreSqlClientException {
+        if (names.isEmpty()) return Map.of();
+        try (Connection connection = connectConfiguredDatabase()) {
+            beginPolicyTransaction(connection, true);
+            return Map.copyOf(physicalScopes(connection, clusterIdentifier(connection), names));
+        } catch (SQLException | RuntimeException e) {
+            throw new PostgreSqlClientException("Failed to inspect PostgreSQL database bindings", e);
+        }
+    }
+
+    @Override public String clusterBinding() throws PostgreSqlClientException {
+        try (Connection connection = connectConfiguredDatabase()) {
+            beginPolicyTransaction(connection, true);
+            return clusterIdentifier(connection);
+        } catch (SQLException | RuntimeException e) {
+            throw new PostgreSqlClientException("Cannot verify PostgreSQL cluster", e);
         }
     }
 
@@ -464,6 +565,7 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                 FROM pg_catalog.pg_database AS d CROSS JOIN pg_catalog.pg_control_system() AS c
                 WHERE d.datname = pg_catalog.current_database()
                   AND d.datname::text COLLATE pg_catalog."C" = ?
+                  AND pg_catalog.to_regclass('pact_store.unit_state') IS NULL
                 """)) {
             query.setString(1, database);
             try (var rows = query.executeQuery()) {
@@ -485,7 +587,6 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         }
     }
 
-    @Override
     public Set<Grant> getManagedGrants(Set<String> databases)
             throws PostgreSqlClientException {
         Set<Grant> result = new HashSet<>();
@@ -510,90 +611,9 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
     }
 
     @Override
-    public Set<DefaultPrivilegeGrant> getManagedDefaultPrivileges(
-            Set<DefaultPrivilegeScope> scopes
-    ) throws PostgreSqlClientException {
-        Set<DefaultPrivilegeGrant> result = new HashSet<>();
-        Set<String> databases = scopes.stream()
-                .map(DefaultPrivilegeScope::database)
-                .collect(java.util.stream.Collectors.toSet());
-        for (String database : databases) {
-            Set<DefaultPrivilegeScope> databaseScopes = scopes.stream()
-                    .filter(scope -> scope.database().equals(database))
-                    .collect(java.util.stream.Collectors.toSet());
-            try (Connection connection = connectScopeDatabase(database, false)) {
-                if (connection == null) continue;
-                verifyAuthoritativeSuperuser(connection);
-                try (Statement statement = connection.createStatement()) {
-                    statement.execute("SET search_path TO pg_catalog");
-                }
-                for (AclDefaultPrivilege acl
-                        : loadAclDefaultPrivileges(connection, databaseScopes)) {
-                    if (isManagedDefaultPrivilege(acl, database)) {
-                        result.add(acl.grant());
-                    }
-                }
-            }
-            catch (SQLException e) {
-                throw new PostgreSqlClientException(
-                        "Failed to read PACT-owned PostgreSQL default "
-                                + "privileges in database '" + database + "'",
-                        e
-                );
-            }
-        }
-        return Set.copyOf(result);
-    }
-
-    @Override
-    public void validateReferences(Set<Grant> grants, Set<DefaultPrivilegeGrant> defaults,
-            Set<Identity> identities) throws PostgreSqlClientException {
-        Set<String> ensured = identities.stream().filter(Identity::ensure).map(Identity::principal)
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
-        if (!identities.isEmpty()) {
-            try (Connection connection = connectConfiguredDatabase()) {
-                verifyAuthoritativeSuperuser(connection);
-                connection.setReadOnly(true);
-                JdbcReferences.identities(connection, identities);
-                JdbcRoleMemberships.plan(connection, config, identities, true);
-            } catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException("Failed to validate PostgreSQL identity references", e);
-            }
-        }
-        Set<String> databases = grants.stream().map(Grant::database)
-                .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
-        defaults.forEach(value -> databases.add(value.scope().database()));
-        for (String database : databases) {
-            try (Connection connection = connect(database)) {
-                verifyAuthoritativeSuperuser(connection);
-                connection.setReadOnly(true);
-                connection.setSchema("pg_catalog");
-                JdbcReferences.grants(connection, database, grants, defaults, ensured);
-            } catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException("Failed to validate PostgreSQL references in database '"
-                        + database + "'", e);
-            }
-        }
-    }
-
-    @Override
-    public void reconcileIdentities(
-            Set<Identity> previous,
-            Set<Identity> desired
-    ) throws PostgreSqlClientException {
-        try {
-            reconcileIdentities(previous, desired, () -> {});
-        } catch (BackendException e) {
-            throw new PostgreSqlClientException("Failed to verify PostgreSQL identity scope", e);
-        }
-    }
-
-    @Override
-    public boolean reconcileIdentities(Set<Identity> previous, Set<Identity> desired, WriteScopeVerifier verifier)
-            throws PostgreSqlClientException, BackendException {
-        if (desired.isEmpty()) {
-            return false;
-        }
+    public void applyCluster(String expectedCluster, Set<Identity> previous, Set<Identity> desired)
+            throws PostgreSqlClientException {
+        if (desired.isEmpty()) return;
         for (Identity identity : desired) {
             if (identity.passwordSource() != null
                     && identity.password() == null) {
@@ -609,449 +629,26 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
             previousByPrincipal.put(identity.principal(), identity);
         }
 
-        return inIdentityTransaction("reconcile PostgreSQL identities", connection -> {
-            var memberships = JdbcRoleMemberships.plan(connection, config, desired, true);
-            List<Identity> ordered = desired.stream().sorted(java.util.Comparator.comparing(Identity::principal)).toList();
-            boolean changed = false;
-            for (Identity identity : ordered) {
-                changed |= reconcileIdentity(connection, previousByPrincipal.get(identity.principal()), identity, verifier);
-            }
-            if (!memberships.isEmpty()) verifier.verify();
-            JdbcRoleMemberships.apply(connection, config, desired, memberships);
-            return changed || !memberships.isEmpty();
-        });
-    }
-
-    @Override
-    public void restoreRoleMemberships(Set<Identity> identities) throws PostgreSqlClientException {
-        try {
-            restoreRoleMemberships(identities, () -> {});
-        } catch (BackendException e) {
-            throw new PostgreSqlClientException("Failed to verify PostgreSQL membership scope", e);
-        }
-    }
-
-    @Override
-    public void restoreRoleMemberships(Set<Identity> identities, WriteScopeVerifier verifier)
-            throws PostgreSqlClientException, BackendException {
-        if (identities.isEmpty()) return;
-        inIdentityTransaction("restore PostgreSQL role memberships", connection -> {
-            var memberships = JdbcRoleMemberships.plan(connection, config, identities, false);
-            if (!memberships.isEmpty()) verifier.verify();
-            JdbcRoleMemberships.apply(connection, config, identities, memberships);
-            return !memberships.isEmpty();
-        });
-    }
-
-    private boolean inIdentityTransaction(String operation, IdentityOperation work)
-            throws PostgreSqlClientException, BackendException {
         try (Connection connection = connectConfiguredDatabase()) {
             verifyAuthoritativeSuperuser(connection);
             connection.setAutoCommit(false);
             try {
-                boolean changed = work.run(connection);
+                if (!clusterIdentifier(connection).equals(expectedCluster)) {
+                    throw new SQLException("PostgreSQL cluster changed before identity writes");
+                }
+                var memberships = JdbcRoleMemberships.plan(connection, config, desired, true);
+                for (var identity : desired.stream().sorted(java.util.Comparator.comparing(Identity::principal)).toList()) {
+                    reconcileIdentity(connection, previousByPrincipal.get(identity.principal()), identity);
+                }
+                JdbcRoleMemberships.apply(connection, config, desired, memberships);
                 connection.commit();
-                log.debug("phase=identity_sync result=committed operation={}", operation);
-                return changed;
-            } catch (BackendException | SQLException | RuntimeException e) {
+                log.debug("phase=identity_sync result=committed");
+            } catch (SQLException | RuntimeException e) {
                 rollback(connection, e);
                 throw e;
             }
         } catch (SQLException | RuntimeException e) {
-            throw new PostgreSqlClientException("Failed to " + operation, e);
-        }
-    }
-
-    @FunctionalInterface
-    private interface IdentityOperation { boolean run(Connection connection) throws SQLException, BackendException; }
-
-    @Override
-    public void validateOwnerships(Set<Ownership> desired, Set<String> ensuredRoles)
-            throws PostgreSqlClientException {
-        if (desired.isEmpty()) return;
-        requireOwnershipMode();
-        for (String database : desired.stream().map(owner -> owner.target().database())
-                .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new))) {
-            try (Connection connection = connect(database)) {
-                verifyAuthoritativeSuperuser(connection);
-                JdbcOwnership.resolve(connection, database, desired, ensuredRoles);
-            } catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException("Failed to validate PostgreSQL ownership in database '"
-                        + database + "'", e);
-            }
-        }
-    }
-
-    private void requireOwnershipMode() throws PostgreSqlClientException {
-        if (config.reconciliationMode() != PostgreSqlReconciliationMode.AUTHORITATIVE) {
-            throw new PostgreSqlClientException("PostgreSQL ownership requires authoritative reconciliation mode");
-        }
-    }
-
-    @Override
-    public void validateForeignServerAccess(Set<ForeignServerScope> usages,
-            Set<ForeignServerScope> transitionScope, Set<ForeignDataWrapperScope> wrapperUsages,
-            Set<ForeignDataWrapperScope> wrapperScope, Set<Identity> identities,
-            ForeignServerWriteProgress progress) throws PostgreSqlClientException {
-        if ((!usages.isEmpty() || !transitionScope.isEmpty() || !wrapperUsages.isEmpty() || !wrapperScope.isEmpty())
-                && config.reconciliationMode() != PostgreSqlReconciliationMode.AUTHORITATIVE) {
-            throw new PostgreSqlClientException("PostgreSQL foreign-server and foreign-data-wrapper USAGE require authoritative reconciliation mode");
-        }
-        Set<String> ensuredRoles = identities.stream().filter(Identity::ensure).map(Identity::principal)
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
-        Set<String> databases = new java.util.TreeSet<>();
-        usages.forEach(value -> databases.add(value.database()));
-        transitionScope.forEach(value -> databases.add(value.database()));
-        wrapperUsages.forEach(value -> databases.add(value.database()));
-        wrapperScope.forEach(value -> databases.add(value.database()));
-        for (String database : databases) {
-            boolean required = usages.stream().anyMatch(value -> database.equals(value.database()))
-                    || wrapperUsages.stream().anyMatch(value -> database.equals(value.database()));
-            try (Connection connection = connectScopeDatabase(database, required)) {
-                if (connection == null) continue;
-                verifyAuthoritativeSuperuser(connection);
-                connection.setReadOnly(true);
-                Set<ForeignServerScope> dbUsages = usages.stream().filter(value -> database.equals(value.database()))
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
-                Set<ForeignServerScope> dbScope = transitionScope.stream().filter(value -> database.equals(value.database()))
-                        .collect(java.util.stream.Collectors.toUnmodifiableSet());
-                Set<ForeignDataWrapperScope> dbWrapperUsages = wrapperUsages.stream()
-                        .filter(value -> database.equals(value.database())).collect(java.util.stream.Collectors.toUnmodifiableSet());
-                Set<ForeignDataWrapperScope> dbWrapperScope = wrapperScope.stream()
-                        .filter(value -> database.equals(value.database())).collect(java.util.stream.Collectors.toUnmodifiableSet());
-                JdbcForeignServers.validate(connection, dbUsages, dbScope, ensuredRoles, progress);
-                JdbcForeignDataWrappers.validate(connection, dbWrapperUsages, dbWrapperScope, ensuredRoles, progress);
-            } catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException("Failed to validate PostgreSQL foreign-server access in database '"
-                        + database + "'", e);
-            }
-        }
-    }
-
-    @Override
-    public void synchronizeForeignServerAccess(Set<ForeignServerScope> transitionScope,
-            Set<ForeignServerScope> usages, Set<ForeignDataWrapperScope> wrapperScope,
-            Set<ForeignDataWrapperScope> wrapperUsages, ForeignServerWriteProgress progress)
-            throws PostgreSqlClientException {
-        validateForeignServerAccess(usages, transitionScope, wrapperUsages, wrapperScope, Set.of(), progress);
-        Set<String> databases = java.util.stream.Stream.concat(
-                        transitionScope.stream().map(ForeignServerScope::database),
-                        wrapperScope.stream().map(ForeignDataWrapperScope::database))
-                .collect(java.util.stream.Collectors.toCollection(java.util.TreeSet::new));
-        for (String database : databases) {
-            boolean required = usages.stream().anyMatch(value -> database.equals(value.database()))
-                    || wrapperUsages.stream().anyMatch(value -> database.equals(value.database()));
-            try (Connection connection = connectScopeDatabase(database, required)) {
-                if (connection == null) continue;
-                verifyAuthoritativeSuperuser(connection);
-                connection.setAutoCommit(false);
-                try {
-                    try (Statement statement = connection.createStatement()) {
-                        statement.execute("SET LOCAL search_path TO pg_catalog");
-                    }
-                    JdbcForeignServers.synchronize(connection, database, transitionScope, usages, progress);
-                    JdbcForeignDataWrappers.synchronize(connection, database, wrapperScope, wrapperUsages, progress);
-                    connection.commit();
-                } catch (SQLException | RuntimeException e) {
-                    rollback(connection, e);
-                    throw e;
-                }
-            } catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException("Failed to reconcile PostgreSQL foreign-server access in database '"
-                        + database + "'", e);
-            }
-        }
-    }
-
-    @Override
-    public void synchronize(
-            Set<String> databases,
-            Set<Grant> desired,
-            Set<DefaultPrivilegeGrant> desiredDefaults,
-            Set<DefaultPrivilegeScope> defaultScopes,
-            Set<DefaultPrivilegeOverride> overrides
-    )
-            throws PostgreSqlClientException {
-        synchronize(databases, desired, desiredDefaults, defaultScopes, overrides, Set.of());
-    }
-
-    @Override
-    public void synchronize(Set<String> databases, Set<Grant> desired,
-            Set<DefaultPrivilegeGrant> desiredDefaults, Set<DefaultPrivilegeScope> defaultScopes,
-            Set<DefaultPrivilegeOverride> overrides, Set<Ownership> ownerships)
-            throws PostgreSqlClientException {
-        // Identities have been ensured by the backend. Recheck every desired
-        // reference across databases before even the first ACL transaction.
-        validateReferences(desired, desiredDefaults, Set.of());
-        if (!ownerships.isEmpty()) {
-            requireOwnershipMode();
-            if (ownerships.stream().anyMatch(owner -> !databases.contains(owner.target().database()))) {
-                throw new PostgreSqlClientException("Desired ownership is outside PostgreSQL reconciliation scope");
-            }
-            // Preflight every database before the first database can commit.
-            validateOwnerships(ownerships, Set.of());
-        }
-        for (Grant grant : desired) {
-            if (!databases.contains(grant.database())) {
-                throw new PostgreSqlClientException(
-                        "Desired grant is outside its PostgreSQL reconciliation scope"
-                );
-            }
-        }
-        for (DefaultPrivilegeScope scope : defaultScopes) {
-            if (!databases.contains(scope.database())) {
-                throw new PostgreSqlClientException(
-                        "Default privilege scope is outside its PostgreSQL "
-                                + "reconciliation scope"
-                );
-            }
-        }
-        for (DefaultPrivilegeGrant grant : desiredDefaults) {
-            if (!defaultScopes.contains(grant.scope())) {
-                throw new PostgreSqlClientException(
-                        "Desired default privilege is outside its PostgreSQL "
-                                + "reconciliation scope"
-                );
-            }
-        }
-        // Each database needs its own connection, so the sync is atomic per
-        // database only; the backend transaction compensates across databases.
-        for (String database : new java.util.TreeSet<>(databases)) {
-            boolean required = desired.stream().anyMatch(grant -> database.equals(grant.database()))
-                    || desiredDefaults.stream().anyMatch(grant -> database.equals(grant.scope().database()))
-                    || ownerships.stream().anyMatch(owner -> database.equals(owner.target().database()));
-            try (Connection connection = connectScopeDatabase(database, required)) {
-                if (connection == null) continue;
-                verifyAuthoritativeSuperuser(connection);
-                connection.setAutoCommit(false);
-                log.debug("database={} phase=database_sync result=started", database);
-                try {
-                    synchronizeDatabase(
-                            connection,
-                            database,
-                            desired,
-                            desiredDefaults,
-                            defaultScopes,
-                            overrides,
-                            ownerships
-                    );
-                    connection.commit();
-                    log.debug("database={} phase=database_sync result=committed", database);
-                }
-                catch (SQLException | RuntimeException e) {
-                    log.debug("database={} action=rollback result=attempted error_type={}", database, e.getClass().getSimpleName());
-                    rollback(connection, e);
-                    throw e;
-                }
-            }
-            catch (SQLException | RuntimeException e) {
-                throw new PostgreSqlClientException(
-                        "Failed to synchronize PostgreSQL grants in database '"
-                                + database + "'",
-                        e
-                );
-            }
-        }
-    }
-
-    private void synchronizeDatabase(
-            Connection connection,
-            String database,
-            Set<Grant> desired,
-            Set<DefaultPrivilegeGrant> desiredDefaults,
-            Set<DefaultPrivilegeScope> defaultScopes,
-            Set<DefaultPrivilegeOverride> overrides,
-            Set<Ownership> ownerships
-    ) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            statement.execute("SET LOCAL search_path TO pg_catalog");
-        }
-        JdbcOwnership.apply(connection, database, ownerships);
-        List<Grant> databaseGrants = desired.stream()
-                .filter(grant -> grant.database().equals(database))
-                .toList();
-        Set<Grant> wanted = expand(
-                connection,
-                database,
-                databaseGrants
-        );
-        Set<DefaultPrivilegeScope> databaseDefaultScopes = defaultScopes.stream()
-                .filter(scope -> scope.database().equals(database))
-                .collect(java.util.stream.Collectors.toSet());
-        Set<DefaultPrivilegeGrant> databaseDefaults = desiredDefaults.stream()
-                .filter(grant -> grant.scope().database().equals(database))
-                .collect(java.util.stream.Collectors.toSet());
-        Set<Grant> inherited = expandDefaultPrivileges(
-                connection,
-                database,
-                databaseDefaults
-        );
-        inherited.removeIf(grant -> overrides.stream()
-                .anyMatch(override -> override.matches(grant)));
-        wanted.addAll(inherited);
-
-        if (config.reconciliationMode()
-                == PostgreSqlReconciliationMode.AUTHORITATIVE) {
-            synchronizeAuthoritativeDatabase(connection, database, wanted);
-        }
-        else {
-            if (wanted.stream().anyMatch(grant -> "PUBLIC".equals(grant.role()))) {
-                throw new SQLException(
-                        "PostgreSQL PUBLIC grants require authoritative "
-                                + "reconciliation mode"
-                );
-            }
-            Set<Grant> actual = loadManagedGrants(connection, database);
-            GrantDiff.Result diff = GrantDiff.diff(actual, wanted);
-            if (!diff.delete().isEmpty() || !diff.create().isEmpty()) {
-                for (Grant grant : diff.delete()) {
-                    execute(connection, "REVOKE", grant);
-                }
-                actual = loadManagedGrants(connection, database);
-                for (Grant grant : GrantDiff.diff(actual, wanted).create()) {
-                    execute(connection, "GRANT", grant);
-                }
-                GrantDiff.Result remaining = GrantDiff.diff(
-                        loadManagedGrants(connection, database),
-                        wanted
-                );
-                if (!remaining.create().isEmpty()
-                        || !remaining.delete().isEmpty()) {
-                    throw new SQLException(
-                            "PostgreSQL did not apply the complete desired ACL "
-                                    + "in database '" + database + "' ("
-                                    + remaining.create().size()
-                                    + " grant(s) missing, "
-                                    + remaining.delete().size()
-                                    + " stale grant(s) remain); verify the "
-                                    + "grantor's authority and GRANT OPTION"
-                    );
-                }
-            }
-        }
-        synchronizeDefaultPrivileges(
-                connection,
-                database,
-                databaseDefaults,
-                databaseDefaultScopes
-        );
-    }
-
-    private void synchronizeDefaultPrivileges(
-            Connection connection,
-            String database,
-            Set<DefaultPrivilegeGrant> desired,
-            Set<DefaultPrivilegeScope> scopes
-    ) throws SQLException {
-        if (scopes.isEmpty()) {
-            return;
-        }
-        if (config.reconciliationMode()
-                == PostgreSqlReconciliationMode.GRANTOR
-                && desired.stream().anyMatch(
-                        grant -> "PUBLIC".equals(grant.role()))) {
-            throw new SQLException(
-                    "PostgreSQL PUBLIC default privileges require "
-                            + "authoritative reconciliation mode"
-            );
-        }
-
-        List<AclDefaultPrivilege> revocations = new ArrayList<>();
-        for (AclDefaultPrivilege acl
-                : loadAclDefaultPrivileges(connection, scopes)) {
-            if (isManagedDefaultPrivilege(acl, database)
-                    && (!desired.contains(acl.grant()) || acl.grantable())) {
-                revocations.add(acl);
-            }
-        }
-        revocations.sort(java.util.Comparator
-                .comparing(AclDefaultPrivilege::grantor)
-                .thenComparing(acl -> acl.grant().toString()));
-        for (AclDefaultPrivilege acl : revocations) {
-            executeDefaultPrivilege(
-                    connection,
-                    "REVOKE",
-                    acl.grant(),
-                    acl.grantable() && desired.contains(acl.grant()),
-                    acl.grantor()
-            );
-        }
-
-        Set<DefaultPrivilegeGrant> actual = managedDefaultPrivileges(
-                loadAclDefaultPrivileges(connection, scopes),
-                database
-        );
-        for (DefaultPrivilegeGrant grant : desired.stream()
-                .sorted(java.util.Comparator.comparing(
-                        DefaultPrivilegeGrant::toString
-                ))
-                .toList()) {
-            if (!actual.contains(grant)) {
-                executeDefaultPrivilege(
-                        connection, "GRANT", grant, false, null
-                );
-            }
-        }
-
-        Set<AclDefaultPrivilege> finalAcl =
-                loadAclDefaultPrivileges(connection, scopes);
-        Set<DefaultPrivilegeGrant> finalPrivileges =
-                managedDefaultPrivileges(finalAcl, database);
-        Set<DefaultPrivilegeGrant> missing = new HashSet<>(desired);
-        missing.removeAll(finalPrivileges);
-        Set<DefaultPrivilegeGrant> stale =
-                new HashSet<>(finalPrivileges);
-        stale.removeAll(desired);
-        long grantOptions = 0;
-        for (AclDefaultPrivilege acl : finalAcl) {
-            if (isManagedDefaultPrivilege(acl, database) && acl.grantable()) {
-                grantOptions++;
-            }
-        }
-        if (!missing.isEmpty() || !stale.isEmpty() || grantOptions > 0) {
-            throw new SQLException(
-                    "PostgreSQL default privilege reconciliation is "
-                            + "incomplete in database '" + database + "' ("
-                            + missing.size() + " missing, "
-                            + stale.size() + " stale, "
-                            + grantOptions + " grant option(s) remain)"
-            );
-        }
-    }
-
-    private Set<DefaultPrivilegeGrant> managedDefaultPrivileges(
-            Set<AclDefaultPrivilege> acl,
-            String database
-    ) throws SQLException {
-        Set<DefaultPrivilegeGrant> result = new HashSet<>();
-        for (AclDefaultPrivilege entry : acl) {
-            if (isManagedDefaultPrivilege(entry, database)) {
-                result.add(entry.grant());
-            }
-        }
-        return result;
-    }
-
-    private void executeDefaultPrivilege(
-            Connection connection,
-            String operation,
-            DefaultPrivilegeGrant grant,
-            boolean grantOptionOnly,
-            String grantor
-    ) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            if (grantor != null) {
-                statement.execute(
-                        "SET LOCAL ROLE " + quoteIdentifier(grantor)
-                );
-            }
-            String sql = defaultPrivilegeStatement(operation, grant, grantOptionOnly);
-            log.debug("database={} action=default_privilege result=started grant={} sql={}", grant.scope().database(), grant, sql);
-            statement.execute(sql);
-            log.debug("database={} action=default_privilege result=executed grant={}", grant.scope().database(), grant);
-            if (grantor != null) {
-                statement.execute("SET LOCAL ROLE NONE");
-            }
+            throw new PostgreSqlClientException("Failed to reconcile PostgreSQL identities", e);
         }
     }
 
@@ -1075,143 +672,57 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         return prefix + action;
     }
 
-    private void synchronizeAuthoritativeDatabase(
-            Connection connection,
-            String database,
-            Set<Grant> wanted
-    ) throws SQLException {
-        Set<AclGrant> actual = loadAclGrants(connection, database);
-        for (AclGrant acl : revocations(actual, wanted)) {
-            executeSql(connection, database, revokeCommands(connection, acl, wanted.contains(acl.grant())));
-        }
-        Set<Grant> actualGrants = authoritativeGrants(loadAclGrants(connection, database), wanted);
-        executeSql(connection, database, grantCommands(wanted, actualGrants));
-        verifyAuthoritativeAcl(connection, database, wanted);
-    }
-
-    static List<AclGrant> revocations(Set<AclGrant> actual, Set<Grant> wanted) {
-        return actual.stream()
-            .filter(acl -> !acl.granteeIsOwner())
-            .filter(acl -> !wanted.contains(acl.grant())
-                    || acl.grantable())
-            .sorted(java.util.Comparator
-                    .comparingInt((AclGrant acl) -> revokeOrder(
-                            acl.grant().target().level()
-                    ))
-                    .reversed()
-                    .thenComparing(AclGrant::grantor)
-                    .thenComparing(acl -> acl.grant().toString()))
-                .toList();
-    }
-
     static List<String> grantCommands(Set<Grant> wanted, Set<Grant> actual) {
-        return wanted.stream().filter(grant -> !actual.contains(grant))
+        return AclPolicy.additions(wanted, actual).stream()
                 .map(grant -> statement("GRANT", grant)).sorted().toList();
     }
 
-    private void verifyAuthoritativeAcl(Connection connection, String database, Set<Grant> wanted)
-            throws SQLException {
-        Set<AclGrant> finalAcl = loadAclGrants(connection, database);
-        Set<Grant> finalGrants = authoritativeGrants(finalAcl, wanted);
-        Set<Grant> missing = new HashSet<>(wanted);
-        missing.removeAll(finalGrants);
-    Set<Grant> stale = authoritativeManagedGrants(finalAcl);
-        stale.removeAll(wanted);
-        long grantOptions = finalAcl.stream()
-                .filter(acl -> !acl.granteeIsOwner()
-                        && acl.grantable())
-                .count();
-        if (!missing.isEmpty() || !stale.isEmpty() || grantOptions > 0) {
-            throw new SQLException(
-                    "PostgreSQL authoritative ACL reconciliation is incomplete "
-                            + "in database '" + database + "' ("
-                            + missing.size() + " missing grant(s), "
-                            + stale.size() + " stale grant(s), "
-                            + grantOptions + " grant option(s) remain)"
-            );
-        }
+    static List<String> revokeCommands(Connection connection, List<AclPolicy.Revocation> actions) throws SQLException {
+        return revokeCommands(actions, usage -> hasSchemaUsage(connection, usage));
     }
 
-    private static int revokeOrder(GrantLevel level) {
-        return switch (level) {
-            case COLUMN -> 4;
-            case TABLE, SEQUENCE, FUNCTION, PROCEDURE, FOREIGN_SERVER, FOREIGN_DATA_WRAPPER -> 3;
-            case SCHEMA -> 2;
-            case DATABASE -> 1;
-        };
+    @FunctionalInterface
+    interface SchemaUsage {
+        boolean has(Grant usage) throws SQLException;
     }
 
-    static Set<Grant> authoritativeGrants(
-            Set<AclGrant> aclGrants,
-            Set<Grant> wanted
-    ) {
-        Set<Grant> result = new HashSet<>();
-        Map<GrantTarget, Set<String>> ownerGranteesByTarget = new HashMap<>();
-        for (AclGrant acl : aclGrants) {
-            if (!acl.granteeIsOwner()) {
-                result.add(acl.grant());
-            } else {
-                ownerGranteesByTarget.computeIfAbsent(acl.grant().target(), ignored -> new HashSet<>())
-                        .add(acl.grant().role());
+    static List<String> revokeCommands(List<AclPolicy.Revocation> actions, SchemaUsage lookup) throws SQLException {
+        // All child revokes precede schema revokes. Temporary USAGE is undone after each command.
+        Map<Grant, Boolean> usage = new HashMap<>();
+        List<String> sql = new ArrayList<>();
+        for (var action : actions) {
+            var acl = action.entry();
+            var target = acl.grant().target();
+            Grant temporaryUsage = null;
+            if (target.schema() != null && target.level() != GrantLevel.SCHEMA) {
+                var required = new Grant(target.pathTo(GrantLevel.SCHEMA), acl.grantor(), Privilege.USAGE);
+                if (!usage.containsKey(required)) usage.put(required, lookup.has(required));
+                if (!usage.get(required)) temporaryUsage = required;
             }
+            if (temporaryUsage != null) sql.add(statement("GRANT", temporaryUsage));
+            sql.add("SET LOCAL ROLE " + quoteIdentifier(acl.grantor()));
+            sql.add(revokeStatement(acl.grant(), action.grantOptionOnly()) + " CASCADE");
+            sql.add("SET LOCAL ROLE NONE");
+            if (temporaryUsage != null) sql.add(statement("REVOKE", temporaryUsage));
         }
-        for (Grant grant : wanted) {
-            GrantTarget ownedTarget = grant.target().level() == GrantLevel.COLUMN
-                    ? grant.target().pathTo(GrantLevel.TABLE)
-                    : grant.target();
-            if (ownerGranteesByTarget.getOrDefault(ownedTarget, Set.of()).contains(grant.role())) {
-                result.add(grant);
-            }
-        }
-        return result;
+        return List.copyOf(sql);
     }
 
-    private Set<Grant> authoritativeManagedGrants(Set<AclGrant> aclGrants) {
-        Set<Grant> result = new HashSet<>();
-        for (AclGrant acl : aclGrants) {
-            if (!acl.granteeIsOwner()) {
-                result.add(acl.grant());
-            }
-        }
-        return result;
-    }
-
-    static List<String> revokeCommands(
-            Connection connection,
-            AclGrant acl,
-            boolean grantOptionOnly
-    ) throws SQLException {
-        Grant temporaryUsage = null;
-        GrantTarget target = acl.grant().target();
-        if (target.schema() != null && target.level() != GrantLevel.SCHEMA) {
-            try (PreparedStatement query = connection.prepareStatement("""
+    private static boolean hasSchemaUsage(Connection connection, Grant required) throws SQLException {
+        try (PreparedStatement query = connection.prepareStatement("""
                     SELECT pg_catalog.has_schema_privilege(r.oid, n.oid, 'USAGE')
                     FROM pg_catalog.pg_roles r CROSS JOIN pg_catalog.pg_namespace n
                     WHERE r.rolname = ? AND n.nspname = ?
                     """)) {
-                query.setString(1, acl.grantor());
-                query.setString(2, target.schema());
-                try (ResultSet rows = query.executeQuery()) {
-                    if (!rows.next()) throw new SQLException("Missing PostgreSQL ACL grantor/schema reference");
-                    boolean usage = rows.getBoolean(1);
-                    if (rows.wasNull() || rows.next()) throw new SQLException("Malformed PostgreSQL grantor privilege catalog");
-                    if (!usage) {
-                        // Ownership need not include schema USAGE. Resolve REVOKE as
-                        // the recorded grantor without leaving it any extra rights.
-                        // This grant and its revoke are invisible outside this transaction.
-                        temporaryUsage = new Grant(new GrantTarget(target.database(), target.schema(), null, null),
-                                acl.grantor(), Privilege.USAGE);
-                    }
-                }
+            query.setString(1, required.role());
+            query.setString(2, required.target().schema());
+            try (ResultSet rows = query.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Missing PostgreSQL ACL grantor/schema reference");
+                boolean usage = rows.getBoolean(1);
+                if (rows.wasNull() || rows.next()) throw new SQLException("Malformed PostgreSQL grantor privilege catalog");
+                return usage;
             }
         }
-        List<String> sql = new ArrayList<>();
-        if (temporaryUsage != null) sql.add(statement("GRANT", temporaryUsage));
-        sql.add("SET LOCAL ROLE " + quoteIdentifier(acl.grantor()));
-        sql.add(revokeStatement(acl.grant(), grantOptionOnly) + " CASCADE");
-        sql.add("SET LOCAL ROLE NONE");
-        if (temporaryUsage != null) sql.add(statement("REVOKE", temporaryUsage));
-        return List.copyOf(sql);
     }
 
     private static void executeSql(Connection connection, String database, List<String> sql) throws SQLException {
@@ -1274,12 +785,10 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         );
     }
 
-    private boolean reconcileIdentity(
+    private void reconcileIdentity(
             Connection connection,
             Identity previous,
-            Identity desired,
-            WriteScopeVerifier verifier
-    ) throws SQLException, BackendException {
+            Identity desired) throws SQLException {
         Boolean canLogin = roleCanLogin(connection, desired.principal());
         if (canLogin == null) {
             if (!desired.ensure()) {
@@ -1293,14 +802,13 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                     + (desired.password() == null
                     ? ""
                     : " PASSWORD " + quotePassword(desired.password().reveal()));
-            verifier.verify();
             executeIdentityDdl(
                     connection,
                     sql,
                     desired.principal(),
                     "create"
             );
-            return true;
+            return;
         }
 
         if (desired.password() != null
@@ -1314,16 +822,13 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                 && passwordChanged(previous, desired)) {
             String sql = "ALTER ROLE " + quoteIdentifier(desired.principal())
                     + " PASSWORD " + quotePassword(desired.password().reveal());
-            verifier.verify();
             executeIdentityDdl(
                     connection,
                     sql,
                     desired.principal(),
                     "set password for"
             );
-            return true;
         }
-        return false;
     }
 
     private Boolean roleCanLogin(Connection connection, String role)
@@ -1432,7 +937,7 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         return Set.copyOf(result);
     }
 
-    private Set<AclGrant> loadAclGrants(
+    static Set<AclGrant> loadAclGrants(
             Connection connection,
             String database
     ) throws SQLException {
@@ -1600,7 +1105,7 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         }
     }
 
-    private Set<AclDefaultPrivilege> loadAclDefaultPrivileges(
+    static Set<AclDefaultPrivilege> loadAclDefaultPrivileges(
             Connection connection,
             Set<DefaultPrivilegeScope> scopes
     ) throws SQLException {
@@ -1645,33 +1150,6 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
         return Set.copyOf(result);
     }
 
-    private boolean isManagedDefaultPrivilege(
-            AclDefaultPrivilege acl,
-            String database
-    ) throws SQLException {
-        if (acl.granteeIsOwner()) {
-            return false;
-        }
-        if (config.reconciliationMode()
-                == PostgreSqlReconciliationMode.AUTHORITATIVE) {
-            return true;
-        }
-        DefaultPrivilegeGrant grant = acl.grant();
-        if (!config.username().equals(acl.grantor())
-                || config.username().equals(grant.role())
-                || "PUBLIC".equals(grant.role())) {
-            return false;
-        }
-        if (acl.grantable()) {
-            throw new SQLException(
-                    "PACT grantor has a grant-option default privilege in "
-                            + "database '" + database + "'; grant options are "
-                            + "outside the managed contract"
-            );
-        }
-        return true;
-    }
-
     private static AclGrant aclGrant(
             GrantTarget target,
             String role,
@@ -1713,227 +1191,6 @@ public final class JdbcPostgreSqlClient implements PostgreSqlClient {
                 return null;
             }
             throw e;
-        }
-    }
-
-    private Set<Grant> expand(
-            Connection connection,
-            String database,
-            List<Grant> grants
-    ) throws SQLException {
-        Set<Grant> result = new HashSet<>();
-        for (Grant grant : grants) {
-            if (grant.target().level() == GrantLevel.FUNCTION
-                    || grant.target().level() == GrantLevel.PROCEDURE) {
-                result.add(resolveRoutine(connection, grant));
-            }
-            else {
-                result.add(grant);
-            }
-        }
-        return result;
-    }
-
-    private Set<Grant> expandDefaultPrivileges(
-            Connection connection,
-            String database,
-            Set<DefaultPrivilegeGrant> defaults
-    ) throws SQLException {
-        Set<Grant> result = new HashSet<>();
-        for (DefaultPrivilegeGrant defaultGrant : defaults) {
-            DefaultPrivilegeScope scope = defaultGrant.scope();
-            if (!database.equals(scope.database())) {
-                continue;
-            }
-            switch (scope.type()) {
-                case TABLES -> {
-                    for (OwnedObject object : listOwnedObjects(
-                            connection, LIST_TABLES, scope.schema())) {
-                        if (scope.creator().equals(object.owner())) {
-                            result.add(new Grant(
-                                    new GrantTarget(
-                                            database, scope.schema(),
-                                            object.name(), null
-                                    ),
-                                    defaultGrant.role(),
-                                    defaultGrant.privilege()
-                            ));
-                        }
-                    }
-                }
-                case SEQUENCES -> {
-                    for (OwnedObject object : listOwnedObjects(
-                            connection, LIST_SEQUENCES, scope.schema())) {
-                        if (scope.creator().equals(object.owner())) {
-                            result.add(new Grant(
-                                    new GrantTarget(
-                                            database, scope.schema(), null,
-                                            null, object.name()
-                                    ),
-                                    defaultGrant.role(),
-                                    defaultGrant.privilege()
-                            ));
-                        }
-                    }
-                }
-                case ROUTINES -> {
-                    for (RoutineObject object
-                            : listOwnedRoutines(connection, scope.schema())) {
-                        if (scope.creator().equals(object.owner())) {
-                            RoutineSignature signature =
-                                    RoutineSignature.parse(
-                                            quoteIdentifier(object.name())
-                                                    + "(" + object.arguments()
-                                                    + ")"
-                                    );
-                            boolean procedure = "p".equals(object.kind());
-                            result.add(new Grant(
-                                    new GrantTarget(
-                                            database,
-                                            scope.schema(),
-                                            null,
-                                            null,
-                                            null,
-                                            procedure ? null : signature,
-                                            procedure ? signature : null
-                                    ),
-                                    defaultGrant.role(),
-                                    defaultGrant.privilege()
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        return result;
-    }
-
-    private List<OwnedObject> listOwnedObjects(
-            Connection connection,
-            String sql,
-            String schema
-    ) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.setString(1, schema);
-            try (ResultSet rows = statement.executeQuery()) {
-                List<OwnedObject> result = new ArrayList<>();
-                while (rows.next()) {
-                    result.add(new OwnedObject(
-                            rows.getString(1),
-                            rows.getString(2)
-                    ));
-                }
-                return result;
-            }
-        }
-    }
-
-    private List<RoutineObject> listOwnedRoutines(
-            Connection connection,
-            String schema
-    ) throws SQLException {
-        try (PreparedStatement statement =
-                     connection.prepareStatement(LIST_ROUTINES)) {
-            statement.setString(1, schema);
-            try (ResultSet rows = statement.executeQuery()) {
-                List<RoutineObject> result = new ArrayList<>();
-                while (rows.next()) {
-                    result.add(new RoutineObject(
-                            rows.getString(1),
-                            rows.getString(2),
-                            rows.getString(3),
-                            rows.getString(4)
-                    ));
-                }
-                return result;
-            }
-        }
-    }
-
-    private record OwnedObject(String name, String owner) {
-    }
-
-    private record RoutineObject(
-            String name,
-            String arguments,
-            String kind,
-            String owner
-    ) {
-    }
-
-    private Grant resolveRoutine(Connection connection, Grant grant)
-            throws SQLException {
-        boolean procedure = grant.target().level() == GrantLevel.PROCEDURE;
-        RoutineSignature signature = procedure
-                ? grant.target().procedure()
-                : grant.target().function();
-        String identity = quoteIdentifier(grant.target().schema()) + "."
-                + quoteIdentifier(signature.name()) + "("
-                + signature.arguments() + ")";
-        long oid;
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT pg_catalog.to_regprocedure(?)::oid"
-        )) {
-            statement.setString(1, identity);
-            try (ResultSet rows = statement.executeQuery()) {
-                if (!rows.next() || rows.getObject(1) == null) {
-                    throw new SQLException(
-                            "PostgreSQL routine does not exist: "
-                                    + grant.target().schema() + "."
-                                    + signature.display()
-                    );
-                }
-                oid = rows.getLong(1);
-            }
-        }
-
-        String kindPredicate = procedure
-                ? "p.prokind = 'p'"
-                : "p.prokind IN ('f', 'a', 'w')";
-        try (PreparedStatement statement = connection.prepareStatement("""
-                SELECT p.proname,
-                       pg_catalog.oidvectortypes(p.proargtypes)
-                FROM pg_catalog.pg_proc AS p
-                WHERE p.oid = ? AND %s
-                """.formatted(kindPredicate))) {
-            statement.setLong(1, oid);
-            try (ResultSet rows = statement.executeQuery()) {
-                if (!rows.next()) {
-                    throw new SQLException(
-                            "Target is not a PostgreSQL "
-                                    + (procedure ? "procedure: " : "function: ")
-                                    + grant.target().schema() + "."
-                                    + signature.display()
-                    );
-                }
-                RoutineSignature canonical = RoutineSignature.parse(
-                        quoteIdentifier(rows.getString(1))
-                                + "(" + rows.getString(2) + ")"
-                );
-                return new Grant(
-                        new GrantTarget(
-                                grant.target().database(),
-                                grant.target().schema(),
-                                null,
-                                null,
-                                null,
-                                procedure ? null : canonical,
-                                procedure ? canonical : null
-                        ),
-                        grant.role(),
-                        grant.privilege()
-                );
-            }
-        }
-    }
-
-    private void execute(Connection connection, String operation, Grant grant)
-            throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            String sql = statement(operation, grant);
-            log.debug("database={} action={} result=started grant={} sql={}", grant.database(), operation, grant, sql);
-            statement.execute(sql);
-            log.debug("database={} action={} result=executed grant={}", grant.database(), operation, grant);
         }
     }
 

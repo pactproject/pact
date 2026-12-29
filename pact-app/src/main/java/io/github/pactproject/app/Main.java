@@ -1,5 +1,6 @@
 package io.github.pactproject.app;
 
+import io.github.pactproject.api.DiagnosticSanitizer;
 import java.nio.file.Path;
 import java.util.Arrays;
 import org.slf4j.Logger;
@@ -16,7 +17,7 @@ public final class Main
     public static void main(String[] args)
     {
         if (args.length > 0 && args[0].equals("pact-preview")) {
-            int status = PreviewCommand.run(Arrays.copyOfRange(args, 1, args.length), System.out, System.err);
+            int status = new PreviewCommand().run(Arrays.copyOfRange(args, 1, args.length), System.out, System.err);
             if (status != 0) {
                 System.exit(status);
             }
@@ -49,7 +50,7 @@ public final class Main
             );
         }
         catch (Exception e) {
-            log.error("PACT failed during initialization", e);
+            log.error("PACT failed during initialization reason={}", reason(e));
             System.exit(1);
             return;
         }
@@ -64,9 +65,15 @@ public final class Main
             application.run();
         }
         catch (Exception e) {
-            log.error("PACT failed during execution", e);
+            log.error("PACT failed during execution reason={}", reason(e));
             System.exit(1);
         }
+    }
+
+    private static String reason(Exception failure)
+    {
+        return failure instanceof PactApplicationException
+                ? DiagnosticSanitizer.redact(failure.getMessage()) : failure.getClass().getName();
     }
 
     private static void closeApplication(PactApplication application)
@@ -75,7 +82,7 @@ public final class Main
             application.close();
         }
         catch (Exception e) {
-            log.warn("Failed to close PACT cleanly", e);
+            log.warn("Failed to close PACT cleanly reason={}", reason(e));
         }
     }
 }

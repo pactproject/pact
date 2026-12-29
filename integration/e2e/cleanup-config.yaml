@@ -1,3 +1,8 @@
+stateStore:
+  installationId: filesystem-e2e
+  jdbcUrl: jdbc:postgresql://pact-postgres:5432/pact_checkpoints
+  username: ${PACT_POSTGRES_USER}
+  password: ${PACT_POSTGRES_PASSWORD}
 stateProvider:
   type: filesystem
   config:
@@ -10,7 +15,6 @@ backends:
       username: ${PACT_IT_RANGER_USERNAME}
       password: ${PACT_IT_RANGER_PASSWORD}
       service-name: ${PACT_IT_RANGER_SERVICE_NAME}
-      managed-only: "true"
   - id: registry
     type: artifact-keeper
     config:
@@ -29,4 +33,3 @@ backends:
       endpoint: ${PACT_IT_ELASTICSEARCH_ENDPOINT}
       username: ${PACT_IT_ELASTICSEARCH_USERNAME}
       password: ${PACT_IT_ELASTICSEARCH_PASSWORD}
-      reconciliation-mode: authoritative

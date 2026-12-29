@@ -7,8 +7,6 @@ import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 import io.fabric8.kubernetes.client.dsl.base.ResourceDefinitionContext;
 import io.github.pactproject.api.Access;
 import io.github.pactproject.api.PactState;
-import io.github.pactproject.api.StateReconciler;
-import io.github.pactproject.api.exception.StateReconciliationException;
 import io.github.pactproject.api.value.ObjectValue;
 import io.github.pactproject.api.value.SetValue;
 import io.github.pactproject.api.value.Value;
@@ -90,7 +88,7 @@ class KubernetesLiveIntegrationTest {
                 new KubernetesStateProvider(client, config);
         boolean created = false;
         try {
-            provider.start(reconciler);
+            provider.startUnits(reconciler);
             client.genericKubernetesResources(context)
                     .inNamespace(namespace)
                     .resource(resource)
@@ -103,10 +101,10 @@ class KubernetesLiveIntegrationTest {
                     namespace,
                     name,
                     candidate -> !finalizers(candidate).contains(finalizer)
-                            && "Ready".equals(status(candidate).get("phase"))
+                            && !status(candidate).containsKey("phase")
             );
             assertNotNull(ready);
-            assertEquals(spec, status(ready).get("lastAppliedSpec"));
+            org.junit.jupiter.api.Assertions.assertFalse(status(ready).containsKey("lastAppliedSpec"));
 
             PactState applied = reconciler.awaitStateSize(1);
             Access access = applied.accesses().iterator().next();
@@ -142,10 +140,10 @@ class KubernetesLiveIntegrationTest {
                             io.fabric8.kubernetes.client.dsl.base.PatchContext.of(
                                     io.fabric8.kubernetes.client.dsl.base.PatchType.JSON), stalePatch));
             assertEquals(409, conflict.getCode(), "Native API must reject stale status resourceVersion");
-            assertEquals(spec, status(statusResource.get()).get("lastAppliedSpec"));
+            org.junit.jupiter.api.Assertions.assertFalse(status(statusResource.get()).containsKey("lastAppliedSpec"));
             RecordingReconciler restartedReconciler = new RecordingReconciler();
             provider = new KubernetesStateProvider(client, config);
-            provider.start(restartedReconciler);
+            provider.startUnits(restartedReconciler);
             assertEquals(applied, restartedReconciler.awaitStateSize(1));
 
             client.genericKubernetesResources(context)
@@ -259,18 +257,16 @@ class KubernetesLiveIntegrationTest {
         return value;
     }
 
-    private static final class RecordingReconciler implements StateReconciler {
+    private static final class RecordingReconciler implements io.github.pactproject.api.UnitStateProvider.Reconciler {
         private volatile PactState state = PactState.empty();
-
-        @Override
-        public void restoreAppliedState(PactState restoredState) {
-            state = restoredState;
-        }
-
-        @Override
-        public void apply(PactState desiredState)
-                throws StateReconciliationException {
-            state = desiredState;
+        public java.util.Set<String> backendIds() { return java.util.Set.of("customRangerService"); }
+        public java.util.Set<String> resourceScopeBackends() { return java.util.Set.of(); }
+        public io.github.pactproject.api.UnitStateProvider.Report reconcile(
+                io.github.pactproject.api.UnitStateProvider.Snapshot snapshot,
+                io.github.pactproject.api.UnitStateProvider.SnapshotCheck check) {
+            var entries = snapshot.declarations().get("customRangerService");
+            state = entries == null ? PactState.empty() : entries.getFirst().value();
+            return new io.github.pactproject.api.UnitStateProvider.Report(java.util.Set.of(), List.of());
         }
 
         private PactState awaitStateSize(int expectedSize)

@@ -1,4 +1,7 @@
 package io.github.pactproject.elasticsearch.client;
+import io.github.pactproject.elasticsearch.ElasticsearchUnits;
+
+import io.github.pactproject.core.UnitSession;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpServer;
@@ -31,14 +34,14 @@ class ElasticsearchHttpClientTest {
         server.start();
         var config = new ElasticsearchConfig(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), null, null, "test-key", "require");
         try (var client = new ElasticsearchHttpClient(config)) {
-            var backend = new io.github.pactproject.elasticsearch.ElasticsearchBackend("search", config, client);
+            var backend = new UnitSession(new ElasticsearchUnits("search", config, client));
             var privileges = io.github.pactproject.api.value.Value.set(java.util.Set.of(io.github.pactproject.api.value.Value.string("monitor")));
             var permissions = io.github.pactproject.api.value.Value.object(java.util.Map.of("cluster", privileges));
             var access = new io.github.pactproject.api.Access("alice",
                     new io.github.pactproject.api.Resource("search", java.util.Map.of("cluster", "*")), java.util.Map.of("permissions", permissions));
             var desired = new io.github.pactproject.api.PactState(java.util.Set.of(access));
-            assertThrows(io.github.pactproject.api.exception.BackendException.class,
-                    () -> backend.prepareTransaction(io.github.pactproject.api.PactState.empty(), desired));
+            assertThrows(io.github.pactproject.spi.BackendException.class,
+                    () -> backend.apply(desired));
             assertEquals(0, mutations.get());
         } finally { server.stop(0); }
     }
@@ -125,6 +128,9 @@ class ElasticsearchHttpClientTest {
             JsonNode user = client.getUser("alice x");
 
             assertEquals("alice x", user.path("username").asText());
+            assertTrue(user.path("roles").isArray(), user::toString);
+            assertTrue(user.path("metadata").isObject(), user::toString);
+            assertTrue(user.path("enabled").isBoolean(), user::toString);
             assertEquals(
                     "/base/_security/user/alice%20x",
                     observedPath.get()

@@ -1,8 +1,11 @@
 package io.github.pactproject.artifactkeeper.client;
+import io.github.pactproject.artifactkeeper.ArtifactKeeperConfig;
+import io.github.pactproject.artifactkeeper.ArtifactKeeperUnits;
+
+import io.github.pactproject.core.UnitSession;
 
 import com.sun.net.httpserver.HttpServer;
 import io.github.pactproject.api.*;
-import io.github.pactproject.api.exception.BackendOperationException;
 import io.github.pactproject.api.value.Value;
 import io.github.pactproject.artifactkeeper.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -108,10 +111,10 @@ class ArtifactKeeperCatalogTest {
         });
         server.start();
         try {
-            var backend = new ArtifactKeeperBackend("packages", client(server));
+            var backend = new UnitSession(new ArtifactKeeperUnits("packages", new ArtifactKeeperConfig(java.net.URI.create("https://registry.test"), "token", 100), client(server)));
             var desired = new PactState(Set.of(new Access("svc-build", new Resource("packages", Map.of("repository", "repo-1")),
                     Map.of("actions", Value.set(Set.of(Value.string("read")))))));
-            assertThrows(BackendOperationException.class, () -> backend.prepareTransaction(PactState.empty(), desired));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
             assertEquals(0, mutations.get());
         } finally { server.stop(0); }
     }

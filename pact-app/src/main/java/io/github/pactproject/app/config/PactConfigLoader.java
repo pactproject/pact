@@ -1,5 +1,6 @@
 package io.github.pactproject.app.config;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -38,21 +39,27 @@ public final class PactConfigLoader
     {
         try {
             JsonNode source = mapper.readTree(path.toFile());
+            if (source.has("stateStore") && !source.get("stateStore").isObject()) {
+                throw new PactConfigException("stateStore must be an object");
+            }
             return mapper.treeToValue(
                     resolveEnvironmentVariables(source),
                     PactConfig.class
             );
         }
+        catch (JsonProcessingException e) {
+            // Jackson and SnakeYAML can both quote complete lines containing credentials.
+            var location = e.getLocation();
+            var position = location == null || location.getLineNr() < 1 ? ""
+                    : " at line " + location.getLineNr() + ", column " + location.getColumnNr();
+            throw new PactConfigException("Invalid YAML configuration" + position);
+        }
         catch (IOException | RuntimeException e) {
-            throw new PactConfigException(
-                    "Failed to load PACT configuration from "
-                            + path,
-                    e
-            );
+            throw new PactConfigException("Cannot load configuration (" + e.getClass().getSimpleName() + ")");
         }
     }
 
-    private JsonNode resolveEnvironmentVariables(JsonNode source)
+    private JsonNode resolveEnvironmentVariables(JsonNode source) throws PactConfigException
     {
         if (source.isObject()) {
             ObjectNode resolved = mapper.createObjectNode();
@@ -82,7 +89,7 @@ public final class PactConfigLoader
         return source;
     }
 
-    private String substituteEnvironmentVariables(String value)
+    private String substituteEnvironmentVariables(String value) throws PactConfigException
     {
         Matcher matcher = ENVIRONMENT_VARIABLE.matcher(value);
         StringBuilder resolved = new StringBuilder();
@@ -90,7 +97,7 @@ public final class PactConfigLoader
             String variable = matcher.group(1);
             String replacement = environment.apply(variable);
             if (replacement == null) {
-                throw new IllegalArgumentException(
+                throw new PactConfigException(
                         "PACT configuration references unset environment "
                                 + "variable '" + variable + "'"
                 );

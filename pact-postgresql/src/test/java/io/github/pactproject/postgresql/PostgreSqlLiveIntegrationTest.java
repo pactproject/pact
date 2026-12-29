@@ -1,24 +1,21 @@
 package io.github.pactproject.postgresql;
 
+import io.github.pactproject.core.UnitSession;
+
 import io.github.pactproject.api.Access;
-import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.Identity;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.SecretValue;
-import io.github.pactproject.api.exception.BackendOperationException;
 import io.github.pactproject.api.value.Value;
-import io.github.pactproject.core.PactCore;
-import io.github.pactproject.core.exception.ApplyException;
+import io.github.pactproject.core.UnitEngine;
+import io.github.pactproject.spi.Declaration;
 import io.github.pactproject.kubernetes.compile.DataAccessCompiler;
 import io.github.pactproject.postgresql.client.JdbcPostgreSqlClient;
 import io.github.pactproject.postgresql.model.Grant;
 import io.github.pactproject.postgresql.model.GrantTarget;
 import io.github.pactproject.postgresql.model.Privilege;
 import io.github.pactproject.postgresql.model.RoutineSignature;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeGrant;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeScope;
-import io.github.pactproject.postgresql.model.DefaultPrivilegeType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -69,7 +66,7 @@ class PostgreSqlLiveIntegrationTest {
             var inheritOnly = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.readers)))));
             var setOnly = roleMembershipState(List.of(member(fixture.member, false, List.of(
                     Map.of("role", fixture.readers, "inherit", false, "set", true)))));
-            try (var core = new PactCore(List.of(new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(allowlisted))))) {
+            try (var core = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(allowlisted)))) {
                 core.apply(optedOut);
                 assertEquals(2, fixture.memberships(fixture.readers, fixture.member));
                 core.apply(clear);
@@ -83,18 +80,18 @@ class PostgreSqlLiveIntegrationTest {
                 core.apply(setOnly);
                 assertFalse(fixture.hasRole(fixture.member, fixture.readers, "USAGE"));
                 assertTrue(fixture.hasRole(fixture.member, fixture.readers, "SET"));
-                core.reapply(setOnly);
+                core.apply(setOnly);
                 assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
 
                 core.apply(optedOut);
                 core.apply(PactState.empty());
                 assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
-                assertThrows(ApplyException.class, () -> core.apply(roleMembershipState(List.of(
+                assertThrows(io.github.pactproject.spi.BackendException.class, () -> core.apply(roleMembershipState(List.of(
                         member(fixture.member, false, List.of(Map.of("role", fixture.writers)))))));
                 assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
             }
 
-            new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config)).apply(clear);
+            new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config))).apply(clear);
             assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
             assertEquals(0, fixture.memberships(fixture.writers, fixture.member));
             assertEquals(1, fixture.memberships(fixture.readers, fixture.other));
@@ -104,7 +101,7 @@ class PostgreSqlLiveIntegrationTest {
     @Test
     void revokingDirectMembershipRemovesItsInheritedPathButKeepsOtherPaths() throws Exception {
         try (var fixture = new MembershipFixture();
-             var core = new PactCore(List.of(new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config))))) {
+             var core = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config)))) {
             fixture.grant(fixture.writers, fixture.readers, " WITH INHERIT TRUE");
             fixture.grant(fixture.readers, fixture.other, " WITH INHERIT TRUE");
             var throughReaders = Map.of("role", fixture.readers);
@@ -127,66 +124,37 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void roleMembershipPreparationRejectsMissingRolesCyclesAndOutOfScopeDependenciesBeforeWrites() throws Exception {
+    void roleMembershipValidationRejectsMissingRolesCyclesAndOutOfScopeDependenciesBeforeWrites() throws Exception {
         try (var fixture = new MembershipFixture()) {
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config));
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config)));
             String newMember = fixture.fresh;
             var missing = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", newMember + "_missing")))));
-            assertThrows(BackendOperationException.class, () -> backend.apply(missing));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(missing));
             assertFalse(fixture.roleExists(newMember));
 
             fixture.grant(fixture.readers, fixture.writers, "");
             var cycle = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", fixture.readers))),
                     member(fixture.readers, false, List.of(Map.of("role", fixture.writers)))));
-            assertThrows(BackendOperationException.class, () -> backend.apply(cycle));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(cycle));
             assertFalse(fixture.roleExists(newMember));
 
             fixture.grant(fixture.readers, fixture.grantor, " WITH ADMIN TRUE");
             fixture.grant(fixture.readers, fixture.member, " GRANTED BY " + quoteIdentifier(fixture.grantor));
             var blocked = roleMembershipState(List.of(member(newMember, true, null), member(fixture.grantor, false, List.of())));
-            assertThrows(BackendOperationException.class, () -> backend.apply(blocked));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(blocked));
             assertFalse(fixture.roleExists(newMember));
             assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
 
             var valid = roleMembershipState(List.of(member(newMember, true, List.of(Map.of("role", fixture.readers))),
                     member(fixture.grantor, false, List.of()), member(fixture.member, false, List.of())));
-            var transaction = backend.prepareTransaction(PactState.empty(), valid);
+            backend.preview(valid);
             assertFalse(fixture.roleExists(newMember));
             assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
-            transaction.apply();
+            backend.apply(valid);
             assertTrue(fixture.roleExists(newMember));
             assertEquals(1, fixture.memberships(fixture.readers, newMember));
             assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
             assertEquals(0, fixture.memberships(fixture.readers, fixture.grantor));
-        }
-    }
-
-    @Test
-    void restoresPreviouslyDeclaredMembershipsAfterAnotherBackendFails() throws Exception {
-        try (var fixture = new MembershipFixture()) {
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(fixture.config));
-            Backend later = new Backend() {
-                public String id() { return "zz-failure"; }
-                public void apply(PactState state) throws BackendOperationException {
-                    if (!state.accesses().isEmpty()) throw new BackendOperationException("Synthetic apply failure");
-                }
-            };
-            var old = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.readers)))));
-            var changed = roleMembershipState(List.of(member(fixture.member, false, List.of(Map.of("role", fixture.writers))),
-                    member(fixture.other, false, List.of(Map.of("role", fixture.writers)))));
-            try (var core = new PactCore(List.of(backend, later))) {
-                core.apply(old);
-                var failure = new Access("probe", new Resource(later.id(), Map.of("name", "resource")), Map.of());
-                assertThrows(ApplyException.class, () -> core.apply(new PactState(Set.of(failure), changed.identities())));
-                assertEquals(1, fixture.memberships(fixture.readers, fixture.member));
-                assertEquals(0, fixture.memberships(fixture.writers, fixture.member));
-                assertEquals(1, fixture.memberships(fixture.writers, fixture.other), "No previous constraint for this identity");
-                core.apply(changed);
-                assertEquals(0, fixture.memberships(fixture.readers, fixture.member));
-                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
-                core.apply(PactState.empty());
-                assertEquals(1, fixture.memberships(fixture.writers, fixture.member));
-            }
         }
     }
 
@@ -265,6 +233,66 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
+    void unitValidatesReferencesBeforeApplyingAndVerifiesTheLiveAcl() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String database = "pact_unit_" + suffix, role = "pact_reader_" + suffix;
+        createDatabase(config, database);
+        try {
+            createFixture(config, database, SCHEMA);
+            createFixture(config, database, "other");
+            var spec = grantSpec(role, Map.of("database", database, "schema", SCHEMA, "table", TABLE),
+                    "permissions", Map.of("database", List.of("CONNECT"), "schema", List.of("USAGE"),
+                            "table", List.of("SELECT")));
+            var inputs = List.of(new Declaration<>("reader", new DataAccessCompiler().compile(List.of(spec))));
+            var engine = new UnitEngine("it", new io.github.pactproject.core.InMemoryUnitStore());
+            var backend = new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            var missing = engine.reconcile(backend, inputs, () -> {}).getFirst();
+            assertEquals(UnitEngine.Status.FAILED, missing.status());
+            assertEquals(Set.of("reader"), missing.failure().orElseThrow().origins());
+            var identity = new Identity(BACKEND_ID, role, true, "reader/password", "v1", new SecretValue(INITIAL_PASSWORD));
+            var combined = List.of(inputs.getFirst(), new Declaration<>("roles", new PactState(Set.of(), Set.of(identity))));
+            assertTrue(engine.preview(backend, combined).getFirst().report().orElseThrow().contains("would create role"));
+            try (var connection = adminConnection(config);
+                 var query = connection.prepareStatement("SELECT 1 FROM pg_roles WHERE rolname = ?")) {
+                query.setString(1, role);
+                try (var rows = query.executeQuery()) { assertFalse(rows.next()); }
+            }
+            var applied = engine.reconcile(backend, combined, () -> {});
+            assertEquals(List.of(UnitEngine.Status.APPLIED, UnitEngine.Status.APPLIED),
+                    applied.stream().map(UnitEngine.Result::status).toList(), applied.toString());
+            assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+            var redacted = List.of(inputs.getFirst(), new Declaration<>("roles", combined.getLast().value().withoutSecrets()));
+            var unchanged = engine.preview(backend, redacted);
+            assertTrue(unchanged.getFirst().report().orElseThrow().isEmpty());
+            assertTrue(unchanged.getLast().report().orElseThrow().isEmpty());
+            try (var connection = databaseConnection(config, database, config.username(), config.password());
+                 var statement = connection.createStatement()) {
+                statement.execute("GRANT SELECT ON " + quoteIdentifier("other") + "." + quoteIdentifier(TABLE)
+                        + " TO " + quoteIdentifier(role));
+            }
+            var drift = engine.preview(backend, redacted);
+            assertTrue(drift.getFirst().report().orElseThrow().isEmpty());
+            assertTrue(drift.getLast().report().orElseThrow().contains("REVOKE SELECT"), drift.toString());
+            assertTablePrivilege(config, database, role, "other", TABLE, "SELECT", true);
+            engine.reconcile(backend, combined, () -> {});
+            assertTablePrivilege(config, database, role, "other", TABLE, "SELECT", false);
+
+            var wildcard = grantSpec(role, Map.of("database", database, "schema", "oth?r", "table", "*"),
+                    "permissions", Map.of("table", List.of("SELECT")));
+            var expanded = List.of(combined.getFirst(), combined.getLast(),
+                    new Declaration<>("other", new DataAccessCompiler().compile(List.of(wildcard))));
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, expanded, () -> {}).getLast().status());
+            assertTablePrivilege(config, database, role, "other", TABLE, "SELECT", true);
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, combined, () -> {}).getLast().status());
+            assertTablePrivilege(config, database, role, "other", TABLE, "SELECT", false);
+            assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+        } finally {
+            dropDatabaseAndRole(config, database, role);
+        }
+    }
+
+    @Test
     void deniesSubtractAcrossDataAccessSpecsAndPreviewMatchesLiveAcl() throws Exception {
         var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
@@ -293,25 +321,21 @@ class PostgreSqlLiveIntegrationTest {
             var compiler = new DataAccessCompiler();
             var withoutTableDenial = compiler.compile(List.of(allow, exactAllow, columnDeny));
             var withTableDenial = compiler.compile(List.of(deny, columnDeny, allow, exactAllow));
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
-            try (var core = new PactCore(List.of(backend))) {
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
+            try (var core = backend) {
                 core.apply(withoutTableDenial);
                 assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
-                var preview = backend.preview(withoutTableDenial, withTableDenial);
-                assertTrue(preview.incompleteReasons().isEmpty(), preview.incompleteReasons().toString());
-                var aclStatements = preview.sql().stream()
-                        .filter(sql -> sql.statement().startsWith("GRANT ") || sql.statement().startsWith("REVOKE "))
-                        .toList();
-                assertEquals(1, aclStatements.size());
-                assertEquals(database, aclStatements.getFirst().database());
-                assertTrue(aclStatements.getFirst().statement().startsWith("REVOKE SELECT"));
+                var preview = backend.preview(withTableDenial).stream()
+                        .filter(sql -> sql.startsWith("GRANT ") || sql.startsWith("REVOKE ")).toList();
+                assertEquals(1, preview.size());
+                assertTrue(preview.getFirst().startsWith("REVOKE SELECT"), preview.toString());
                 assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
 
                 core.apply(withTableDenial);
                 assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", false);
                 assertTablePrivilege(config, database, role, SCHEMA, TABLE, "INSERT", true);
                 assertTablePrivilege(config, database, role, SCHEMA, sibling, "SELECT", true);
-                assertTrue(backend.preview(withTableDenial, withTableDenial).sql().isEmpty());
+                assertTrue(backend.preview(withTableDenial).isEmpty());
 
                 core.apply(withoutTableDenial);
                 assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
@@ -320,7 +344,7 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     private static Map<String, ?> grantSpec(String role, Map<String, String> target, String field,
-            Map<String, List<String>> privileges) {
+            Map<String, ?> privileges) {
         return Map.of("resources", List.of(Map.of(BACKEND_ID, target,
                 "access", List.of(Map.of("users", List.of(role), field, privileges)))));
     }
@@ -337,9 +361,9 @@ class PostgreSqlLiveIntegrationTest {
                 statement.execute("CREATE ROLE " + quoteIdentifier(role) + " LOGIN PASSWORD " + quoteLiteral(INITIAL_PASSWORD));
             }
             var jdbc = new JdbcPostgreSqlClient(config);
-            var backend = new PostgreSqlBackend(BACKEND_ID, jdbc);
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, jdbc));
             var desired = lifecycleState(database, role);
-            var core = new io.github.pactproject.core.PactCore(java.util.List.of(backend));
+            var core = backend;
             core.apply(desired);
             long oldOid = lifecycleTableOid(config, database);
             assertTrue(lifecycleCanSelect(config, database, role));
@@ -351,21 +375,17 @@ class PostgreSqlLiveIntegrationTest {
             assertFalse(oldOid == lifecycleTableOid(config, database));
             assertFalse(lifecycleCanSelect(config, database, role));
             core.apply(desired);
-            assertFalse(lifecycleCanSelect(config, database, role), "Equal source does not repair external recreation in a running core");
-            var restarted = new io.github.pactproject.core.PactCore(java.util.List.of(backend));
-            restarted.restoreAppliedState(desired);
-            restarted.apply(desired);
             assertTrue(lifecycleCanSelect(config, database, role));
-            restarted.apply(PactState.empty());
-            assertTrue(lifecycleCanSelect(config, database, role), "Releasing the final scope preserves committed ACLs");
-            restarted.apply(emptyPolicy(database));
+            core.apply(PactState.empty());
+            assertFalse(lifecycleCanSelect(config, database, role));
+            core.apply(emptyPolicy(database));
             assertFalse(lifecycleCanSelect(config, database, role));
         } finally { dropDatabaseAndRole(config, database, role); }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"database", "schema", "table", "column", "sequence", "function", "procedure"})
-    void catalogChangesAfterPrepareDistinguishMissingDatabaseFromUnmatchedObjects(String level) throws Exception {
+    void catalogChangesAfterPreviewDistinguishMissingDatabaseFromUnmatchedObjects(String level) throws Exception {
         var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String database = "pact_b12_" + suffix, role = "pact_b12_role_" + suffix;
@@ -393,8 +413,8 @@ class PostgreSqlLiveIntegrationTest {
             };
             var desired = new PactState(Set.of(permissionAccess(role, target, Map.of(level, Set.of(privilege)))),
                     Set.of(new Identity(BACKEND_ID, role, true, null, null, null)));
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
-            var pending = backend.prepareTransaction(PactState.empty(), desired);
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
+            backend.preview(desired);
             try (var connection = level.equals("database") ? adminConnection(config)
                     : databaseConnection(config, database, config.username(), config.password());
                  var statement = connection.createStatement()) {
@@ -411,11 +431,9 @@ class PostgreSqlLiveIntegrationTest {
                 });
             }
             if (level.equals("database")) {
-                assertThrows(io.github.pactproject.api.exception.BackendDependencyException.class, pending::apply);
-                assertThrows(io.github.pactproject.api.exception.BackendDependencyException.class,
-                        () -> backend.prepareTransaction(PactState.empty(), desired));
+                assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
             } else {
-                pending.apply();
+                backend.apply(desired);
                 assertTrue(new JdbcPostgreSqlClient(config).getManagedGrants(Set.of(database)).isEmpty(),
                         "An unmatched selector contributes no grants while keeping full authoritative scope");
             }
@@ -423,7 +441,7 @@ class PostgreSqlLiveIntegrationTest {
                  var query = connection.prepareStatement("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?")) {
                 query.setString(1, role);
                 try (var rows = query.executeQuery()) {
-                    assertEquals(!level.equals("database"), rows.next());
+                    assertEquals(!level.equals("database"), rows.next(), "database discovery precedes role creation");
                 }
             }
         } finally { dropDatabaseAndRole(config, database, role); }
@@ -449,7 +467,7 @@ class PostgreSqlLiveIntegrationTest {
             var accesses = new java.util.HashSet<>(lifecycleState(first, role).accesses());
             accesses.addAll(lifecycleState(first, otherRole).accesses());
             accesses.addAll(lifecycleState(second, otherRole).accesses());
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
             backend.apply(new PactState(accesses));
             assertTrue(lifecycleCanSelect(config, first, role));
             assertTrue(lifecycleCanSelect(config, first, otherRole));
@@ -462,7 +480,7 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void removedPreviousDatabaseDoesNotBlockCleanupOfRemainingDatabase() throws Exception {
+    void missingTrackedDatabaseBlocksAllWritesUntilBindingsAreResolved() throws Exception {
         var config = lifecycleConfig();
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String gone = "pact_b12_gone_" + suffix, remaining = "pact_b12_kept_" + suffix, role = "pact_b12_role_" + suffix;
@@ -477,13 +495,13 @@ class PostgreSqlLiveIntegrationTest {
             var accesses = new java.util.HashSet<>(lifecycleState(gone, role).accesses());
             accesses.addAll(lifecycleState(remaining, role).accesses());
             var previous = new PactState(accesses);
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
             backend.apply(previous);
             try (var connection = adminConnection(config); var statement = connection.createStatement()) {
                 statement.execute("DROP DATABASE " + quoteIdentifier(gone));
             }
-            backend.prepareTransaction(previous, emptyPolicy(remaining), Set.of(previous)).apply();
-            assertFalse(lifecycleCanSelect(config, remaining, role));
+            assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(emptyPolicy(remaining)));
+            assertTrue(lifecycleCanSelect(config, remaining, role), "incomplete database bindings must stop the pass before any writes");
         } finally {
             dropDatabaseAndRole(config, gone);
             dropDatabaseAndRole(config, remaining, role);
@@ -502,9 +520,9 @@ class PostgreSqlLiveIntegrationTest {
                 statement.execute("CREATE ROLE " + quoteIdentifier(role) + " LOGIN PASSWORD " + quoteLiteral(INITIAL_PASSWORD));
             }
             var desired = lifecycleState(database, role);
-            var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+            var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
             backend.apply(desired);
-            var pending = backend.prepareTransaction(desired, desired);
+            backend.preview(desired);
             long oldOid = lifecycleRoleOid(config, role);
             try (var connection = databaseConnection(config, database, config.username(), config.password());
                  var statement = connection.createStatement()) {
@@ -517,14 +535,14 @@ class PostgreSqlLiveIntegrationTest {
             assertFalse(oldOid == lifecycleRoleOid(config, role));
             assertFalse(lifecycleCanSelect(config, database, role));
             // PostgreSQL declarations bind exact names; there is no public OID selector.
-            pending.apply();
+            backend.apply(desired);
             assertTrue(lifecycleCanSelect(config, database, role));
             try (var connection = databaseConnection(config, database, role, UPDATED_PASSWORD);
                  var statement = connection.createStatement();
                  var rows = statement.executeQuery("SELECT * FROM " + quoteIdentifier(SCHEMA) + "." + quoteIdentifier(TABLE))) {
                 assertFalse(rows.next());
             }
-            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
+            backend.apply(emptyPolicy(database));
             assertFalse(lifecycleCanSelect(config, database, role));
         } finally { dropDatabaseAndRole(config, database, role); }
     }
@@ -537,7 +555,7 @@ class PostgreSqlLiveIntegrationTest {
         }
     }
 
-    private static PostgreSqlConfig lifecycleConfig() {
+    static PostgreSqlConfig lifecycleConfig() {
         return PostgreSqlConfig.from(Map.of("jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
                 "username", required("PACT_IT_POSTGRESQL_USERNAME"), "password", required("PACT_IT_POSTGRESQL_PASSWORD")));
     }
@@ -566,85 +584,6 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void restoresPreviousDeclarationAfterRealDatabaseCommitAndInjectedLaterFailure() throws Exception {
-        var config = PostgreSqlConfig.from(Map.of("jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
-                "username", required("PACT_IT_POSTGRESQL_USERNAME"), "password", required("PACT_IT_POSTGRESQL_PASSWORD")));
-        var jdbc = new JdbcPostgreSqlClient(config);
-        String suffix = UUID.randomUUID().toString().replace("-", "");
-        String first = "pact_it_a_" + suffix;
-        String second = "pact_it_z_" + suffix;
-        String role = "pact_it_role_" + suffix;
-        var armed = new java.util.concurrent.atomic.AtomicBoolean();
-        // Fault injection is outside JDBC: the first database really commits before failure.
-        var faulting = new io.github.pactproject.postgresql.api.PostgreSqlClient() {
-            @Override
-            public Map<String, io.github.pactproject.postgresql.client.PostgreSqlDatabasePlan> planPolicy(
-                    io.github.pactproject.postgresql.compile.PostgreSqlPolicy policy, Set<Identity> identities)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                return jdbc.planPolicy(policy, identities);
-            }
-            @Override
-            public void synchronizePolicyDatabase(String database,
-                    List<io.github.pactproject.postgresql.compile.PostgreSqlPolicy.Rule> rules,
-                    String physicalScope, io.github.pactproject.api.WriteScopeVerifier verifier)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException,
-                    io.github.pactproject.api.exception.BackendException {
-                jdbc.synchronizePolicyDatabase(database, rules, physicalScope, verifier);
-                if (armed.compareAndSet(true, false)) {
-                    throw new io.github.pactproject.postgresql.api.PostgreSqlClientException("Injected failure after commit");
-                }
-            }
-            public Set<Grant> getManagedGrants(Set<String> databases)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                return jdbc.getManagedGrants(databases);
-            }
-            public Set<DefaultPrivilegeGrant> getManagedDefaultPrivileges(Set<DefaultPrivilegeScope> scopes)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                return jdbc.getManagedDefaultPrivileges(scopes);
-            }
-            public void reconcileIdentities(Set<Identity> previous, Set<Identity> desired)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                jdbc.reconcileIdentities(previous, desired);
-            }
-            public void synchronize(Set<String> databases, Set<Grant> grants,
-                    Set<DefaultPrivilegeGrant> defaults, Set<DefaultPrivilegeScope> scopes,
-                    Set<io.github.pactproject.postgresql.model.DefaultPrivilegeOverride> overrides)
-                    throws io.github.pactproject.postgresql.api.PostgreSqlClientException {
-                jdbc.synchronize(databases, grants, defaults, scopes, overrides);
-            }
-        };
-        try {
-            createDatabase(config, first);
-            createDatabase(config, second);
-            try (var connection = adminConnection(config); var statement = connection.createStatement()) {
-                statement.execute("CREATE ROLE " + quoteIdentifier(role) + " NOLOGIN");
-            }
-            var firstConnect = permissionAccess(role, Map.of("database", first), Map.of("database", Set.of("CONNECT")));
-            var secondConnect = permissionAccess(role, Map.of("database", second), Map.of("database", Set.of("CONNECT")));
-            var previous = new PactState(Set.of(firstConnect, new Access(role,
-                    new Resource(BACKEND_ID, Map.of("database", second)), Map.of())));
-            var desired = new PactState(Set.of(secondConnect), Set.of(), emptyPolicy(first).resourceScopes());
-            var backend = new PostgreSqlBackend(BACKEND_ID, faulting);
-            backend.prepareTransaction(PactState.empty(), previous).apply();
-            var expected = Set.of(new Grant(new GrantTarget(first, null, null, null), role, Privilege.CONNECT));
-            assertEquals(expected, jdbc.getManagedGrants(Set.of(first, second)));
-
-            var transaction = backend.prepareTransaction(previous, desired);
-            armed.set(true);
-            assertThrows(BackendOperationException.class, transaction::apply);
-            assertTrue(jdbc.getManagedGrants(Set.of(first, second)).isEmpty(), "The first commit is visible externally");
-            transaction.rollback();
-            assertEquals(expected, jdbc.getManagedGrants(Set.of(first, second)));
-            backend.prepareTransaction(previous, desired).apply();
-            assertEquals(Set.of(new Grant(new GrantTarget(second, null, null, null), role, Privilege.CONNECT)),
-                    jdbc.getManagedGrants(Set.of(first, second)));
-        } finally {
-            try { dropDatabaseAndRole(config, first); }
-            finally { dropDatabaseAndRole(config, second, role); }
-        }
-    }
-
-    @Test
     void reconcilesDatabaseObjectGrantsAndRoleIdentity() throws Exception {
         PostgreSqlConfig config = PostgreSqlConfig.from(Map.of(
                 "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
@@ -657,7 +596,7 @@ class PostgreSqlLiveIntegrationTest {
         String role = "pact_it_role_" + UUID.randomUUID().toString()
                 .replace("-", "");
         String schemaName = SCHEMA;
-        PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
+        UnitSession backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, client));
 
         createDatabase(config, database);
         try {
@@ -671,7 +610,7 @@ class PostgreSqlLiveIntegrationTest {
                     "v1",
                     Set.of("SELECT")
             );
-            backend.prepareTransaction(PactState.empty(), initial).apply();
+            backend.apply(initial);
             assertEquals(
                     expectedGrants(database, schemaName, role, "SELECT"),
                     client.getManagedGrants(Set.of(database))
@@ -686,14 +625,14 @@ class PostgreSqlLiveIntegrationTest {
                     "v2",
                     Set.of("INSERT")
             );
-            backend.prepareTransaction(initial, updated).apply();
+            backend.apply(updated);
             assertEquals(
                     expectedGrants(database, schemaName, role, "INSERT"),
                     client.getManagedGrants(Set.of(database))
             );
             assertCanLogin(config, database, role, UPDATED_PASSWORD);
 
-            backend.prepareTransaction(updated, emptyPolicy(database)).apply();
+            backend.apply(emptyPolicy(database));
             assertTrue(client.getManagedGrants(Set.of(database)).isEmpty());
         }
         finally {
@@ -739,8 +678,8 @@ class PostgreSqlLiveIntegrationTest {
             );
             JdbcPostgreSqlClient client =
                     new JdbcPostgreSqlClient(authoritativeConfig);
-            PostgreSqlBackend backend =
-                    new PostgreSqlBackend(BACKEND_ID, client);
+            UnitSession backend =
+                    new UnitSession(new PostgreSqlUnits(BACKEND_ID, client));
             PactState desired = authoritativeState(
                     database,
                     schema,
@@ -753,21 +692,18 @@ class PostgreSqlLiveIntegrationTest {
                             "username", oldGrantor,
                             "password", oldGrantorPassword
                     ));
-            PostgreSqlBackend nonSuperuserBackend = new PostgreSqlBackend(
+            UnitSession nonSuperuserBackend = new UnitSession(new PostgreSqlUnits(
                     BACKEND_ID,
                     new JdbcPostgreSqlClient(
                             nonSuperuserAuthoritativeConfig
                     )
-            );
+            ));
             assertThrows(
-                    BackendOperationException.class,
-                    () -> nonSuperuserBackend.prepareTransaction(
-                            PactState.empty(),
-                            desired
-                    )
+                    io.github.pactproject.spi.BackendException.class,
+                    () -> nonSuperuserBackend.apply(desired)
             );
 
-            backend.prepareTransaction(PactState.empty(), desired).apply();
+            backend.apply(desired);
             assertEquals(
                     Set.of(
                             grant(
@@ -823,7 +759,7 @@ class PostgreSqlLiveIntegrationTest {
             );
             assertNoGrantOptions(adminConfig, database, schema);
 
-            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
+            backend.apply(emptyPolicy(database));
             assertTrue(client.getManagedGrants(Set.of(database)).isEmpty());
             assertPublicDefaultsRevoked(
                     adminConfig,
@@ -844,7 +780,7 @@ class PostgreSqlLiveIntegrationTest {
     }
 
     @Test
-    void authoritativeAdoptionPreservesObjectsAndRollbackReappliesEmptyDeclaration()
+    void authoritativeAdoptionPreservesObjectsAndFinalRemovalClearsGrants()
             throws Exception {
         PostgreSqlConfig adminConfig = PostgreSqlConfig.from(Map.of(
                 "jdbc-url", required("PACT_IT_POSTGRESQL_JDBC_URL"),
@@ -869,7 +805,7 @@ class PostgreSqlLiveIntegrationTest {
         String reportTable = "daily";
         JdbcPostgreSqlClient client =
                 new JdbcPostgreSqlClient(authoritativeConfig);
-        PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
+        UnitSession backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, client));
 
         try {
             try (Connection connection = adminConnection(adminConfig);
@@ -1015,8 +951,8 @@ class PostgreSqlLiveIntegrationTest {
                             + ", 'UPDATE')"
             ));
 
-            var transaction = backend.prepareTransaction(PactState.empty(), desired);
-            transaction.apply();
+            backend.preview(desired);
+            backend.apply(desired);
             Set<Grant> expectedGrants = Set.of(
                     grant(new GrantTarget(database, null, null, null),
                             runtime, Privilege.CONNECT),
@@ -1063,7 +999,7 @@ class PostgreSqlLiveIntegrationTest {
                     )
             );
 
-            transaction.rollback();
+            backend.apply(PactState.empty());
             assertEquals(
                     Set.of(),
                     client.getManagedGrants(Set.of(database))
@@ -1118,7 +1054,7 @@ class PostgreSqlLiveIntegrationTest {
         String column = "name";
         JdbcPostgreSqlClient client =
                 new JdbcPostgreSqlClient(authoritativeConfig);
-        PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
+        UnitSession backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, client));
 
         try {
             createDatabase(adminConfig, database);
@@ -1151,7 +1087,7 @@ class PostgreSqlLiveIntegrationTest {
                     ),
                     Map.of("column", Set.of("SELECT"))
             )));
-            backend.prepareTransaction(PactState.empty(), desired).apply();
+            backend.apply(desired);
 
             assertTrue(hasPrivilege(
                     adminConfig,
@@ -1162,10 +1098,330 @@ class PostgreSqlLiveIntegrationTest {
                             + quoteLiteral(column) + ", 'SELECT')"
             ));
 
-            backend.prepareTransaction(desired, emptyPolicy(database)).apply();
+            backend.apply(emptyPolicy(database));
         }
         finally {
             dropDatabaseAndRole(adminConfig, database, owner);
+        }
+    }
+
+    @Test
+    void implicitCreatorFollowsOwnershipButDoesNotAdoptRecreatedSchema() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String db = "def_" + suffix, owner = "writer_" + suffix, reader = "reader_" + suffix;
+        createDatabase(config, db);
+        try {
+            try (var connection = databaseConnection(config, db, config.username(), config.password());
+                 var sql = connection.createStatement()) {
+                sql.execute("CREATE ROLE " + quoteIdentifier(reader));
+                sql.execute("CREATE ROLE " + quoteIdentifier(owner));
+                sql.execute("CREATE SCHEMA pact_it");
+                var store = new io.github.pactproject.core.InMemoryUnitStore();
+                var engine = new UnitEngine("it", store);
+                var backend = new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config));
+                var schema = Map.of("database", db, "schema", SCHEMA);
+                var defaults = new Declaration<>("defaults", new DataAccessCompiler().compile(List.of(grantSpec(reader, schema,
+                        "defaultPrivileges", Map.of("permissions", Map.of("table", List.of("SELECT")))))));
+                var ownership = new Declaration<>("owner", new DataAccessCompiler().compile(List.of(Map.of("resources",
+                        List.of(Map.of(BACKEND_ID, schema, "access", List.of(Map.of("users", List.of(owner),
+                                "ownership", List.of("schema")))))))));
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, List.of(defaults), () -> {}).getFirst().status());
+                var changed = List.of(defaults, ownership);
+                var forecast = engine.preview(backend, changed).getFirst().report().orElseThrow();
+                assertTrue(forecast.lines().anyMatch(s -> s.contains("REVOKE SELECT ON TABLES")), forecast.toString());
+                assertTrue(forecast.lines().anyMatch(s -> s.contains(owner) && s.contains("GRANT SELECT ON TABLES")));
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, changed, () -> {}).getFirst().status());
+                sql.execute("CREATE TABLE pact_it.old_creator(id int)");
+                sql.execute("SET ROLE " + quoteIdentifier(owner));
+                sql.execute("CREATE TABLE pact_it.new_creator(id int)");
+                sql.execute("RESET ROLE");
+                assertTablePrivilege(config, db, reader, SCHEMA, "old_creator", "SELECT", false);
+                assertTablePrivilege(config, db, reader, SCHEMA, "new_creator", "SELECT", true);
+                sql.execute("DROP SCHEMA pact_it CASCADE");
+                sql.execute("CREATE SCHEMA pact_it AUTHORIZATION " + quoteIdentifier(owner));
+                sql.execute("ALTER DEFAULT PRIVILEGES FOR ROLE " + quoteIdentifier(owner)
+                        + " IN SCHEMA pact_it GRANT UPDATE ON TABLES TO " + quoteIdentifier(reader));
+                var restarted = new UnitEngine("it", store);
+                var empty = List.of(new Declaration<>("scope", emptyPolicy(db)));
+                assertEquals(UnitEngine.Status.FAILED, restarted.reconcile(backend, empty, () -> {}).getFirst().status());
+                sql.execute("SET ROLE " + quoteIdentifier(owner));
+                sql.execute("CREATE TABLE pact_it.recreated(id int)");
+                sql.execute("RESET ROLE");
+                assertTablePrivilege(config, db, reader, SCHEMA, "recreated", "UPDATE", true);
+            }
+        } finally {
+            dropDatabaseAndRole(config, db, owner, reader);
+        }
+    }
+
+    @Test
+    void unitRecomputesGrantsAfterCascadeAndProjectsOwnedSequence() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String db = "cascade_" + suffix, reader = "reader_" + suffix, writer = "writer_" + suffix;
+        createDatabase(config, db);
+        try {
+            createFixture(config, db, SCHEMA);
+            try (var connection = databaseConnection(config, db, config.username(), config.password());
+                 var sql = connection.createStatement()) {
+                sql.execute("CREATE ROLE " + quoteIdentifier(reader));
+                sql.execute("CREATE ROLE " + quoteIdentifier(writer));
+                sql.execute("CREATE FUNCTION pact_it.increment(text) RETURNS text LANGUAGE SQL AS 'SELECT $1'");
+                sql.execute("CREATE TABLE pact_it.chain(id int)");
+                sql.execute("GRANT USAGE ON SCHEMA pact_it TO " + quoteIdentifier(writer));
+                sql.execute("GRANT SELECT ON pact_it.chain TO " + quoteIdentifier(writer) + " WITH GRANT OPTION");
+                sql.execute("SET ROLE " + quoteIdentifier(writer));
+                sql.execute("GRANT SELECT ON pact_it.chain TO " + quoteIdentifier(reader));
+                sql.execute("RESET ROLE");
+                sql.execute("GRANT UPDATE (id) ON pact_it.chain TO " + quoteIdentifier(reader));
+                sql.execute("GRANT UPDATE ON pact_it.chain TO " + quoteIdentifier(reader));
+            }
+            var compiler = new DataAccessCompiler();
+            var state = compiler.compile(List.of(
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", "chain", "column", "id"),
+                            "permissions", Map.of("table", List.of("SELECT"), "column", List.of("UPDATE"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "function", "increment(int4)"),
+                            "permissions", Map.of("function", List.of("EXECUTE")))));
+            var client = new JdbcPostgreSqlClient(config);
+            var engine = new UnitEngine("it", new io.github.pactproject.core.InMemoryUnitStore());
+            var backend = new PostgreSqlUnits(BACKEND_ID, client);
+            var access = new Declaration<>("access", state);
+            var preview = engine.preview(backend, List.of(access)).getFirst().report().orElseThrow();
+            assertTrue(preview.contains("cascading revoke"));
+            assertTrue(preview.contains("REVOKE"));
+            assertTablePrivilege(config, db, writer, SCHEMA, "chain", "SELECT", true);
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, List.of(access), () -> {}).getFirst().status());
+            assertTablePrivilege(config, db, writer, SCHEMA, "chain", "SELECT", false);
+            assertTablePrivilege(config, db, reader, SCHEMA, "chain", "SELECT", true);
+            assertTablePrivilege(config, db, reader, SCHEMA, "chain", "UPDATE", false);
+            assertTrue(hasPrivilege(config, db, "SELECT has_column_privilege('" + reader + "', 'pact_it.chain', 'id', 'UPDATE')"));
+            assertTrue(hasPrivilege(config, db, "SELECT has_function_privilege('" + reader + "', 'pact_it.increment(integer)', 'EXECUTE')"));
+            assertFalse(hasPrivilege(config, db, "SELECT has_function_privilege('" + reader + "', 'pact_it.increment(text)', 'EXECUTE')"));
+
+            var transfer = compiler.compile(List.of(Map.of("resources", List.of(Map.of(BACKEND_ID,
+                    Map.of("database", db, "schema", SCHEMA, "table", TABLE),
+                    "access", List.of(Map.of("users", List.of(writer), "ownership", List.of("table")))))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "sequence", "probe*", "owner", writer),
+                            "permissions", Map.of("sequence", List.of("USAGE")))));
+            var both = List.of(access, new Declaration<>("transfer", transfer));
+            var forecast = engine.preview(backend, both).getFirst().report().orElseThrow();
+            assertFalse(forecast.contains("requires another ACL comparison"), forecast);
+            assertTrue(forecast.lines().anyMatch(s -> s.contains("OWNER TO")));
+            assertTrue(forecast.lines().anyMatch(s -> s.contains("GRANT USAGE ON SEQUENCE")));
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, both, () -> {}).getFirst().status());
+            assertTrue(hasPrivilege(config, db, "SELECT has_sequence_privilege('" + reader + "', 'pact_it.probe_id_seq', 'USAGE')"));
+            assertTrue(engine.preview(backend, both).getFirst().report().orElseThrow().isEmpty());
+        } finally {
+            dropDatabaseAndRole(config, db, writer, reader);
+        }
+    }
+
+    @Test
+    void sqlDiffMatchesFullCatalogAcrossSelectorsAndCleanup() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String db = "diff_" + suffix, reader = "reader_" + suffix;
+        createDatabase(config, db);
+        try {
+            createFixture(config, db, SCHEMA);
+            try (var connection = databaseConnection(config, db, config.username(), config.password());
+                 var sql = connection.createStatement()) {
+                sql.execute("CREATE ROLE " + quoteIdentifier(reader));
+                sql.execute("CREATE TABLE pact_it.\"a%_!*Z\"(id int)");
+                sql.execute("CREATE TABLE pact_it.axx(id int)");
+                sql.execute("CREATE TABLE pact_it.blocked(id int)");
+                sql.execute("CREATE PROCEDURE pact_it.run() LANGUAGE SQL AS 'SELECT 1'");
+                sql.execute("CREATE SEQUENCE pact_it.counter");
+                sql.execute("GRANT DELETE ON TABLE pact_it.axx TO " + quoteIdentifier(reader));
+                sql.execute("GRANT UPDATE(id) ON pact_it.axx TO PUBLIC");
+            }
+            var compiler = new DataAccessCompiler();
+            var state = compiler.compile(List.of(
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA), "defaultPrivileges",
+                            Map.of("permissions", Map.of("table", List.of("SELECT", "UPDATE")))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", TABLE),
+                            "permissions", Map.of("table", List.of("SELECT"))),
+                    grantSpec(reader, Map.of("database", db, "schema", "pact_??", "table", "a%_!\\*?"),
+                            "permissions", Map.of("table", List.of("INSERT"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", "blocked", "sequence", "count*"),
+                            "permissions", Map.of("table", List.of(), "sequence", List.of("USAGE"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", "ax*"),
+                            "denyPermissions", Map.of("table", List.of("UPDATE"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", "probe", "column", "val*"),
+                            "permissions", Map.of("column", List.of("UPDATE"), "schema", List.of("USAGE"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "table", "absent*"),
+                            "permissions", Map.of("database", List.of("CREATE"))),
+                    grantSpec(reader, Map.of("database", db, "schema", SCHEMA, "function", "incr*", "procedure", "run*"),
+                            "permissions", Map.of("function", List.of("EXECUTE"), "procedure", List.of("EXECUTE")))));
+            var client = new JdbcPostgreSqlClient(config);
+            var policy = io.github.pactproject.postgresql.compile.PostgreSqlPolicy.compileUnits(state, BACKEND_ID);
+            var engine = new UnitEngine("it", new io.github.pactproject.core.InMemoryUnitStore());
+            var backend = new PostgreSqlUnits(BACKEND_ID, client);
+            var inputs = List.of(new Declaration<>("diff", state));
+            var expected = client.previewPolicy(policy, Set.of(), Set.of()).databases().get(db);
+            assertTrue(expected.sql().size() > 5);
+            var forecast = engine.preview(backend, inputs).getFirst().report().orElseThrow();
+            assertTrue(forecast.startsWith("-- PostgreSQL applies defaultPrivileges"));
+            assertEquals(expected.sql().stream().map(sql -> sql + ";").toList(), forecast.lines().skip(1).toList());
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+            assertTrue(client.planPolicy(policy, Set.of()).get(db).unchanged());
+            assertTablePrivilege(config, db, reader, SCHEMA, "blocked", "SELECT", false);
+            assertTablePrivilege(config, db, reader, SCHEMA, quoteIdentifier("a%_!*Z"), "INSERT", true);
+            assertTablePrivilege(config, db, reader, SCHEMA, "axx", "INSERT", false);
+            assertEquals(forecast.lines().findFirst().orElseThrow(),
+                    engine.preview(backend, inputs).getFirst().report().orElseThrow());
+            try (var connection = databaseConnection(config, db, config.username(), config.password());
+                 var sql = connection.createStatement()) {
+                sql.execute("GRANT SELECT ON pact_it.probe TO " + quoteIdentifier(reader) + " WITH GRANT OPTION");
+            }
+            var repair = engine.preview(backend, inputs).getFirst().report().orElseThrow();
+            assertTrue(repair.lines().anyMatch(s -> s.contains("REVOKE GRANT OPTION FOR SELECT")));
+            assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+            assertTrue(client.planPolicy(policy, Set.of()).get(db).unchanged());
+            assertEquals(UnitEngine.Status.RELEASED, engine.reconcile(backend, List.of(), () -> {}).getFirst().status());
+            assertTrue(client.planPolicy(new io.github.pactproject.postgresql.compile.PostgreSqlPolicy(
+                    Map.of(db, List.of())), Set.of()).get(db).unchanged());
+        } finally {
+            dropDatabaseAndRole(config, db, reader);
+        }
+    }
+
+    @Test
+    void invalidDefaultCreatorIsLocalAndFailedBeginPreventsAllWrites() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String bad = "bad_" + suffix, good = "good_" + suffix, reader = "reader_" + suffix;
+        createDatabase(config, bad);
+        try {
+            createDatabase(config, good);
+            createFixture(config, bad, SCHEMA);
+            createFixture(config, good, SCHEMA);
+            try (var connection = adminConnection(config); var sql = connection.createStatement()) {
+                sql.execute("CREATE ROLE " + quoteIdentifier(reader));
+            }
+            var client = new JdbcPostgreSqlClient(config);
+            var backend = new PostgreSqlUnits(BACKEND_ID, client);
+            var compiler = new DataAccessCompiler();
+            var select = Map.of("table", List.of("SELECT"));
+            var invalid = new Declaration<>("invalid", compiler.compile(List.of(grantSpec(reader,
+                    Map.of("database", bad, "schema", SCHEMA), "defaultPrivileges",
+                    Map.of("creator", "missing_" + suffix, "permissions", select)))));
+            var valid = new Declaration<>("valid", compiler.compile(List.of(grantSpec(reader,
+                    Map.of("database", good, "schema", SCHEMA), "defaultPrivileges", Map.of("permissions", select)))));
+            var rules = io.github.pactproject.postgresql.compile.PostgreSqlPolicy.compileUnits(valid.value(), BACKEND_ID)
+                    .databases().get(good);
+            var scope = client.databaseBindings(Set.of(good)).get(good);
+            var rejected = new io.github.pactproject.spi.BackendException("checkpoint unavailable");
+            var failure = assertThrows(io.github.pactproject.spi.BackendException.class, () ->
+                    client.applyDatabase(good, rules, scope, Set.of(), recovery -> {
+                        assertEquals(1, recovery.size());
+                        throw rejected;
+                    }));
+            assertEquals(rejected, failure);
+            assertTablePrivilege(config, good, reader, SCHEMA, TABLE, "SELECT", false);
+            var store = new io.github.pactproject.core.InMemoryUnitStore();
+            var engine = new UnitEngine("it", store);
+            var inputs = List.of(invalid, valid);
+            var forecast = engine.preview(backend, inputs);
+            assertEquals(UnitEngine.Status.FAILED, forecast.getFirst().status());
+            assertTrue(forecast.getLast().report().orElseThrow().lines()
+                    .anyMatch(sql -> sql.startsWith("ALTER DEFAULT PRIVILEGES")));
+            var results = engine.reconcile(backend, inputs, () -> {});
+            assertEquals(List.of(UnitEngine.Status.FAILED, UnitEngine.Status.APPLIED),
+                    results.stream().map(UnitEngine.Result::status).toList());
+            assertEquals(Set.of("invalid"), results.getFirst().failure().orElseThrow().origins());
+            assertEquals(Set.of("database/" + good), store.load("it", BACKEND_ID).keySet());
+            assertTablePrivilege(config, good, reader, SCHEMA, TABLE, "SELECT", true);
+        } finally {
+            dropDatabaseAndRole(config, bad);
+            dropDatabaseAndRole(config, good, reader);
+        }
+    }
+
+    @Test
+    void unitDefaultsConvergeAcrossCreationOverridesRestartAndRemoval() throws Exception {
+        var config = lifecycleConfig();
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String database = "defaults_" + suffix, role = "reader_" + suffix;
+        createDatabase(config, database);
+        try {
+            createFixture(config, database, SCHEMA);
+            try (var connection = databaseConnection(config, database, config.username(), config.password());
+                 var sql = connection.createStatement()) {
+                sql.execute("CREATE ROLE " + quoteIdentifier(role));
+                var store = new io.github.pactproject.core.InMemoryUnitStore();
+                var engine = new UnitEngine("it", store);
+                var backend = new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config));
+                var compiler = new DataAccessCompiler();
+                var schema = Map.of("database", database, "schema", SCHEMA);
+                var defaults = new Declaration<>("defaults", compiler.compile(List.of(grantSpec(role, schema,
+                        "defaultPrivileges", Map.of("permissions", Map.of("table", List.of("SELECT", "UPDATE")))))));
+                var keep = new Declaration<>("keep", compiler.compile(List.of(grantSpec(role, schema,
+                        "defaultPrivileges", Map.of("creator", config.username(), "permissions", Map.of("table", List.of("SELECT")))))));
+                var exact = new Declaration<>("exact", compiler.compile(List.of(grantSpec(role,
+                        Map.of("database", database, "schema", SCHEMA, "table", TABLE),
+                        "permissions", Map.of("table", List.of("SELECT"))))));
+                var pattern = new Declaration<>("pattern", compiler.compile(List.of(grantSpec(role,
+                        Map.of("database", database, "schema", SCHEMA, "table", "*"),
+                        "permissions", Map.of("table", List.of("SELECT"))))));
+                var inputs = List.of(defaults, keep, exact, pattern);
+                var plan = engine.preview(backend, inputs).getFirst().report().orElseThrow();
+                assertFalse(plan.contains("requires another ACL comparison"), plan);
+                assertEquals(2, plan.lines().filter(s -> s.startsWith("ALTER DEFAULT PRIVILEGES")).count());
+                assertTrue(plan.lines().anyMatch(w -> w.contains("temporarily grant extra access")));
+                assertTrue(store.load("it", BACKEND_ID).isEmpty());
+                sql.execute("CREATE TABLE pact_it.before_apply(id int)");
+                assertTablePrivilege(config, database, role, SCHEMA, "before_apply", "SELECT", false);
+                var result = engine.reconcile(backend, inputs, () -> {}).getFirst();
+                assertEquals(UnitEngine.Status.APPLIED, result.status(), result.toString());
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "SELECT", true);
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "UPDATE", false);
+                assertTablePrivilege(config, database, role, SCHEMA, "before_apply", "UPDATE", true);
+                sql.execute("CREATE TABLE pact_it.after_apply(id int)");
+                assertTablePrivilege(config, database, role, SCHEMA, "after_apply", "UPDATE", true);
+                assertEquals(plan.lines().findFirst().orElseThrow(),
+                        engine.preview(backend, inputs).getFirst().report().orElseThrow());
+                sql.execute("DROP TABLE pact_it.probe");
+                sql.execute("CREATE TABLE pact_it.probe(id int)");
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "UPDATE", true);
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+                assertTablePrivilege(config, database, role, SCHEMA, TABLE, "UPDATE", false);
+                assertTablePrivilege(config, database, role, SCHEMA, "after_apply", "UPDATE", true);
+
+                engine = new UnitEngine("it", store);
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, List.of(keep), () -> {}).getFirst().status());
+                sql.execute("CREATE TABLE pact_it.retained(id int)");
+                assertTablePrivilege(config, database, role, SCHEMA, "retained", "SELECT", true);
+                assertTablePrivilege(config, database, role, SCHEMA, "retained", "UPDATE", false);
+                var empty = List.of(new Declaration<>("scope", emptyPolicy(database)));
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, empty, () -> {}).getFirst().status());
+                sql.execute("CREATE TABLE pact_it.removed(id int)");
+                assertTablePrivilege(config, database, role, SCHEMA, "retained", "SELECT", false);
+                assertTablePrivilege(config, database, role, SCHEMA, "removed", "SELECT", false);
+
+                var identity = new Identity(BACKEND_ID, role, true, null, null, null);
+                var roles = new Declaration<>("roles", new PactState(Set.of(), Set.of(identity)));
+                assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, List.of(keep, roles), () -> {})
+                        .getLast().status());
+                sql.execute("GRANT UPDATE ON pact_it.retained TO PUBLIC");
+                sql.execute("GRANT INSERT ON pact_it.retained TO " + quoteIdentifier(role));
+                var cleanup = engine.preview(backend, List.of()).getLast().report().orElseThrow();
+                assertTrue(cleanup.lines().anyMatch(s -> s.contains("REVOKE SELECT ON TABLES")));
+                assertTablePrivilege(config, database, role, SCHEMA, "retained", "UPDATE", true);
+                var restarted = new UnitEngine("it", store);
+                assertEquals(List.of(UnitEngine.Status.RELEASED, UnitEngine.Status.RELEASED),
+                        restarted.reconcile(backend, List.of(), () -> {}).stream().map(UnitEngine.Result::status).toList());
+                assertTrue(store.load("it", BACKEND_ID).isEmpty());
+                assertTrue(restarted.reconcile(backend, List.of(), () -> {}).isEmpty());
+                sql.execute("CREATE TABLE pact_it.after_release(id int)");
+                for (String privilege : List.of("SELECT", "UPDATE", "INSERT")) {
+                    assertTablePrivilege(config, database, role, SCHEMA, "retained", privilege, false);
+                }
+                assertTablePrivilege(config, database, role, SCHEMA, "after_release", "SELECT", false);
+            }
+        } finally {
+            dropDatabaseAndRole(config, database, role);
         }
     }
 
@@ -1196,12 +1452,12 @@ class PostgreSqlLiveIntegrationTest {
                     before = rows.getString(1);
                     assertFalse(rows.next());
                 }
-                var backend = new PostgreSqlBackend(BACKEND_ID, new JdbcPostgreSqlClient(config));
+                var backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, new JdbcPostgreSqlClient(config)));
                 var empty = emptyPolicy(database);
                 for (String table : List.of("existing_table", "future_table")) {
                     statement.execute("CREATE TABLE " + SCHEMA + "." + table + " (id integer)");
                     assertTablePrivilege(config, database, role, SCHEMA, table, "SELECT", true);
-                    backend.prepareTransaction(empty, empty).apply();
+                    backend.apply(empty);
                     assertTablePrivilege(config, database, role, SCHEMA, table, "SELECT", false);
                     try (var rows = statement.executeQuery(catalogQuery)) {
                         assertTrue(rows.next());
@@ -1237,7 +1493,7 @@ class PostgreSqlLiveIntegrationTest {
             String analystSchema = "analyst_scratch";
             JdbcPostgreSqlClient client =
                     new JdbcPostgreSqlClient(authoritativeConfig);
-            PostgreSqlBackend backend = new PostgreSqlBackend(BACKEND_ID, client);
+            UnitSession backend = new UnitSession(new PostgreSqlUnits(BACKEND_ID, client));
 
             try {
                 createDatabase(adminConfig, database);
@@ -1278,7 +1534,7 @@ class PostgreSqlLiveIntegrationTest {
                                 Map.of("database", Set.of("CONNECT", "CREATE"))
                         )
                 ));
-                backend.prepareTransaction(PactState.empty(), bootstrap).apply();
+                backend.apply(bootstrap);
 
                 try (Connection connection = databaseConnection(
                         adminConfig,
@@ -1334,7 +1590,7 @@ class PostgreSqlLiveIntegrationTest {
                             Set.of("SELECT"), Set.of("SELECT")));
                 }
                 PactState desired = new PactState(desiredAccesses);
-                backend.prepareTransaction(bootstrap, desired).apply();
+                backend.apply(desired);
 
                 assertTablePrivilege(
                         adminConfig, database, developer, appSchema, "records",
@@ -1436,7 +1692,7 @@ class PostgreSqlLiveIntegrationTest {
                 }
                 assertTablePrivilege(adminConfig, database, analystOne, appSchema,
                         "future_records", "SELECT", false);
-                backend.prepareTransaction(desired, desired).apply();
+                backend.apply(desired);
                 for (String analyst : Set.of(analystOne, analystTwo)) {
                     assertTablePrivilege(
                             adminConfig, database, analyst, appSchema,
@@ -1499,7 +1755,7 @@ class PostgreSqlLiveIntegrationTest {
                                 + quoteLiteral(database) + ", 'CREATE')"
                 ));
 
-                backend.prepareTransaction(desired, emptyPolicy(database)).apply();
+                backend.apply(emptyPolicy(database));
             }
             finally {
                 dropDatabaseAndRole(
@@ -1767,7 +2023,7 @@ class PostgreSqlLiveIntegrationTest {
         }
     }
 
-    private static void createDatabase(
+    static void createDatabase(
             PostgreSqlConfig config,
             String database
     ) throws SQLException {
@@ -1777,7 +2033,7 @@ class PostgreSqlLiveIntegrationTest {
         }
     }
 
-    private static void createFixture(
+    static void createFixture(
             PostgreSqlConfig config,
             String database,
             String schema
@@ -1903,7 +2159,7 @@ class PostgreSqlLiveIntegrationTest {
         }
     }
 
-    private static void assertTablePrivilege(
+    static void assertTablePrivilege(
             PostgreSqlConfig config,
             String database,
             String role,
@@ -2068,7 +2324,7 @@ class PostgreSqlLiveIntegrationTest {
         return dataSource.getConnection(username, password);
     }
 
-    private static void dropDatabaseAndRole(
+    static void dropDatabaseAndRole(
             PostgreSqlConfig config,
             String database,
             String... roles

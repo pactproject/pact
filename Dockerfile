@@ -7,14 +7,14 @@ RUN mvn -B install
 
 RUN set -eu; \
     mkdir -p /dist/lib /dist/plugins; \
-    for module in pact-app pact-filesystem pact-kubernetes pact-ranger pact-artifact-keeper pact-postgresql pact-elasticsearch pact-grafana; do \
+    for module in pact-app pact-store pact-filesystem pact-kubernetes pact-ranger pact-artifact-keeper pact-postgresql pact-elasticsearch pact-grafana; do \
       mvn -B -f "${module}/pom.xml" \
         org.apache.maven.plugins:maven-dependency-plugin:3.7.1:copy-dependencies \
         -DincludeScope=runtime \
         -DoutputDirectory=/dist/lib; \
     done; \
     cp pact-api/target/pact-api-*.jar /dist/lib/; \
-    cp pact-core/target/pact-core-*.jar /dist/lib/; \
+    cp pact-store/target/pact-store-*.jar /dist/lib/; \
     cp pact-app/target/pact-app-*.jar /dist/lib/; \
     cp pact-filesystem/target/pact-filesystem-*.jar /dist/plugins/; \
     cp pact-kubernetes/target/pact-kubernetes-*.jar /dist/plugins/; \

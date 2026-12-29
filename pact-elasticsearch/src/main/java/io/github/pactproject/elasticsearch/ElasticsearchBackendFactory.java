@@ -1,6 +1,5 @@
 package io.github.pactproject.elasticsearch;
 
-import io.github.pactproject.api.Backend;
 import io.github.pactproject.api.BackendFactory;
 import io.github.pactproject.elasticsearch.client.ElasticsearchHttpClient;
 
@@ -13,13 +12,9 @@ public final class ElasticsearchBackendFactory implements BackendFactory {
     }
 
     @Override
-    public Backend create(String id, Map<String, String> config) {
+    public ElasticsearchUnits create(String id, Map<String, String> config) {
         if (id == null || id.isBlank()) throw new IllegalArgumentException("Elasticsearch backend id must not be blank");
-        ElasticsearchConfig parsed = ElasticsearchConfig.from(config);
-        return new ElasticsearchBackend(
-                id,
-                parsed,
-                new ElasticsearchHttpClient(parsed)
-        );
+        var parsed = ElasticsearchConfig.from(config);
+        return new ElasticsearchUnits(id, parsed, new ElasticsearchHttpClient(parsed));
     }
 }

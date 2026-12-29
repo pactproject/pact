@@ -10,12 +10,17 @@
     <parent>
         <groupId>io.github.pactproject</groupId>
         <artifactId>pact</artifactId>
-        <version>13</version>
+        <version>14</version>
     </parent>
 
     <artifactId>pact-api</artifactId>
 
     <dependencies>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-spi</artifactId>
+            <version>${project.parent.version}</version>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

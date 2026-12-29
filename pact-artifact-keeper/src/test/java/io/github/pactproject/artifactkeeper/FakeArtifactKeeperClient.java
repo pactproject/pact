@@ -15,6 +15,7 @@ import java.util.Map;
 import io.github.pactproject.api.value.Value;
 
 final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
+    @Override public String peerId() { return "test-peer"; }
 
     private final List<ArtifactKeeperApiUser> users;
     private final List<ArtifactKeeperApiRepository> repositories;
@@ -35,6 +36,10 @@ final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
     private String failOnDeletePermission;
     private String failOnCreateServiceAccount;
     private boolean failNextCreatePermission;
+    boolean loseNextCreateResponse;
+    boolean ignoreDeletes;
+    ArtifactKeeperApiUser nextCreatedAccountResponse;
+    int permissionReads;
 
     FakeArtifactKeeperClient(
             List<ArtifactKeeperApiUser> users,
@@ -59,6 +64,7 @@ final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
 
     @Override
     public List<ArtifactKeeperApiPermission> getPermissions() {
+        permissionReads++;
         return List.copyOf(permissions);
     }
 
@@ -138,6 +144,10 @@ final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
                 );
 
         permissions.add(permission);
+        if (loseNextCreateResponse) {
+            loseNextCreateResponse = false;
+            throw new ArtifactKeeperClientException("Lost response after create");
+        }
 
         return permission;
     }
@@ -147,6 +157,7 @@ final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
             String id
     ) throws ArtifactKeeperClientException {
         deletePermissionCalls++;
+        if (ignoreDeletes) return;
 
         if (id.equals(failOnDeletePermission)) {
             throw new ArtifactKeeperClientException(
@@ -181,7 +192,7 @@ final class FakeArtifactKeeperClient implements ArtifactKeeperClient {
 
         users.add(user);
 
-        return user;
+        return nextCreatedAccountResponse == null ? user : nextCreatedAccountResponse;
     }
 
     int createPermissionCalls() {

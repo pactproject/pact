@@ -1,0 +1,9 @@
+<project>
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>io.github.pactproject</groupId>
+        <artifactId>pact</artifactId>
+        <version>14</version>
+    </parent>
+    <artifactId>pact-core-api</artifactId>
+</project>

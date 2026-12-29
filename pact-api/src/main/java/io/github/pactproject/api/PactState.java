@@ -3,6 +3,9 @@ package io.github.pactproject.api;
 import java.util.Set;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.HashSet;
+import static java.util.stream.Collectors.groupingBy;
+import static java.util.stream.Collectors.toSet;
 
 public record PactState(
         Set<Access> accesses,
@@ -37,6 +40,21 @@ public record PactState(
 
     public static PactState empty() {
         return new PactState(Set.of(), Set.of());
+    }
+
+    public Map<String, PactState> byBackend() {
+        var grants = accesses.stream().collect(groupingBy(a -> a.resource().backendId(), toSet()));
+        var accounts = identities.stream().collect(groupingBy(Identity::backendId, toSet()));
+        var scopes = resourceScopes.stream().collect(groupingBy(Resource::backendId, toSet()));
+        var ids = new HashSet<>(grants.keySet());
+        ids.addAll(accounts.keySet());
+        ids.addAll(scopes.keySet());
+        var result = new HashMap<String, PactState>();
+        for (String id : ids) {
+            result.put(id, new PactState(grants.getOrDefault(id, Set.of()), accounts.getOrDefault(id, Set.of()),
+                    scopes.getOrDefault(id, Set.of())));
+        }
+        return Map.copyOf(result);
     }
 
     public PactState withoutSecrets() {

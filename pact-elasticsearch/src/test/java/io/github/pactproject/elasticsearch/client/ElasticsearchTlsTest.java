@@ -3,7 +3,6 @@ package io.github.pactproject.elasticsearch.client;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import io.github.pactproject.elasticsearch.ElasticsearchConfig;
-import io.github.pactproject.elasticsearch.ElasticsearchReconciliationMode;
 import io.github.pactproject.elasticsearch.api.ElasticsearchClientException;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.api.io.TempDir;
@@ -70,7 +69,7 @@ class ElasticsearchTlsTest {
 
     private static ElasticsearchConfig config(String host, Path certificate) {
         return new ElasticsearchConfig(URI.create("https://" + host + ":" + server.getAddress().getPort()),
-                "pact", "test-credential", null, "require", ElasticsearchReconciliationMode.MANAGED, certificate);
+                "pact", "test-credential", null, "require", certificate);
     }
     private static Path certificate(String name) throws Exception {
         var store = directory.resolve(name + ".p12");

@@ -1,8 +1,35 @@
 # PACT Ranger backend
 
+## Experimental v14 entry point
+
+`RangerBackendFactory.create` supplies one SimpleUnit per service.
+Each pass reads the current service definition and policies.
+Use a stable endpoint per instance ID. The key includes service ID, type,
+and name. Discovery requires an exact name and numeric ID.
+The service GUID binds the instance in the store. A missing GUID blocks it.
+An unused instance is skipped. Removing the last declaration after adoption
+clears in-scope policies and retains users even after a lost first response. Explicit identities, empty
+per-source entries and standalone resource scopes are rejected.
+
+Registration reads the ServiceDef. Every reconciliation validates the aggregate
+against the current definition, even when declarations are unchanged.
+Preview lists policy changes and warns about possible user creation. Apply
+revalidates the service and definition, finishes the accepted service batch and reads
+policies back before confirmation. Run one writer and force reconciliation
+after external changes. Service IDs alone cannot detect endpoint replacement.
+Ranger 2.9 can omit empty `groups` and `roles` arrays on policy items.
+Comparison treats these omissions as empty lists for allow, deny, mask and
+row filter items. Non-empty groups and roles still participate in the diff.
+
+The policy catalog must identify the configured service on every policy. A missing or mismatched
+service blocks the entire pass before user or policy writes. Policy comparison
+includes allow and deny exceptions and additional resource maps. Since PACT does
+not declare these fields, existing non-empty values are removed when reconciling
+a policy to its declared form. Missing, null and empty arrays are equivalent.
+
 `pact-ranger` reconciles a PACT backend state with policy state in one Apache
-Ranger service. It loads the configured Ranger ServiceDef for each prepared
-transaction and uses its resource names, parent relationships,
+Ranger service. Each pass loads the configured Ranger ServiceDef and uses
+its resource names, parent relationships,
 recursive-resource support, access types, and optional data-mask/row-filter
 definitions when compiling PACT `Access` objects. Compilation has no
 service-type-specific Ozone or Trino branches.
@@ -11,7 +38,7 @@ The backend id identifies the service block used in PACT state (and in
 `DataAccess.spec.resources`); it is an arbitrary instance name and need not
 match the Ranger ServiceDef type. PACT discovers the type from the configured
 Ranger service. Configure one backend per Ranger
-service instance. By default, PACT treats every policy in the configured
+service instance. PACT treats every policy in the configured
 service as part of its authoritative state: policies absent from desired state
 are deleted, and a same-name policy may be updated to match PACT's desired
 policy. This is intentionally a service-wide, destructive scope; use a
@@ -43,30 +70,24 @@ Credentials use HTTP Basic authentication. At reconciliation time, PACT loads
 the named Ranger service, reads its ServiceDef type from that service, and
 fetches that ServiceDef. `service-type` is not configured separately.
 
-### Preserving non-PACT policies
+### Upgrading to full-service reconciliation
 
-Set `managed-only: "true"` to opt into reconciling only policies carrying the
-`managed` label. PACT-generated policies carry this label. Policies without it
-are left unchanged and are not deleted; this is not the default because PACT's
-configured desired state is intended to be authoritative.
+Remove `managed-only` from the configuration, even if its value was false.
+Both values are rejected before client creation. PACT keeps the `managed`
+label on generated policies for compatibility. Labels never restrict scope.
+A policy matching a desired name is updated in place. All other undeclared
+policies, including Ranger defaults, are deleted.
 
-```yaml
-  - id: ozone
-    type: ranger
-    config:
-      base-url: http://ranger.example/service/
-      username: pact
-      password: "<secret>"
-      service-name: ozone-cluster
-      managed-only: "true"
-```
-
-In this mode, if a non-managed policy already has the deterministic name of a
-desired PACT policy, PACT cannot adopt or delete that policy and Ranger may
-reject the create as a duplicate. Resolve the collision explicitly (for
-example, rename or remove the external policy) before retrying. The option
-does not reduce the permission needed to read service policies; it only
-narrows which policies PACT changes.
+Before switching from label-only management, export the service policies,
+declare every policy that must survive and stop all writers. Existing
+`/all/` checkpoints remain valid. A pre-release v14 `/managed/` checkpoint
+blocks reconciliation, including final cleanup. To opt in, back up the
+store, verify the service GUID, numeric ID, type and name, then change only
+the scope segment of that exact row's `unit_id` from `/managed/` to `/all/`
+in `pact_store.unit_state`. Match the instance, backend, old unit ID and revision.
+Expect exactly one row and no existing full-service checkpoint. Keep the
+binding and state intact. This step is unnecessary for upgrades from v12.
+Review dry-run updates and deletions before enabling apply.
 
 ## Access mapping
 
@@ -112,11 +133,7 @@ ServiceDef also exposes `read_acl`, `write_acl`, and `assume_role`. The generic
 DataAccess compiler intentionally does not impose those old service-specific
 enums; values are checked against the configured service's ServiceDef.
 
-Policy names are deterministic. Prepared transactions compile both previous
-and desired declarations; rollback uses the normal synchronizer to reapply the
-previous declaration, rather than restoring manual policy drift. The default
-scope includes every policy returned for the configured service. With
-`managed-only: "true"`, only policies with the `managed` label participate.
+Policy names are deterministic. Scope includes every policy in the configured service.
 
 Before creating or updating desired policies, PACT ensures every user referenced
 by their allow, deny, data-mask, or row-filter items exists in Ranger. It uses
@@ -141,26 +158,25 @@ than HDFS/Ozone/Trino/Kafka object UUIDs. Recreating an external path, table or
 topic under the same name retains the policy's name-based meaning; PACT does
 not query those applications' object catalogs or prove their enforcement.
 Ranger policy IDs are physical CRUD identities: apply/cleanup reads current
-policies and never relies on a stale ID saved during preparation. Managed-only
-collision rules still reject an unrelated unlabelled replacement policy.
+policies and never relies on a stale ID saved during preparation.
 
-Every apply and compensation re-reads the configured service type/ServiceDef
+Every pass reads the configured service type and ServiceDef
 and recompiles its target declaration before user or policy writes. A service
 type changed since preparation requires a fresh reconciliation; disappeared or
 invalid privileges fail before writes. Access-driven user ensure also runs for
 matching policies, allowing a removed Ranger user to be restored on an actual
 apply without rewriting the policy. These accounts remain after cleanup.
-This is not a periodic repair trigger: an equal declaration remains skipped by
-core after successful startup, while startup or source transitions invoke the
-backend. Kubernetes may opt into `reconciliation-interval-millis` to force fresh
-current-state passes without source changes; the default is disabled. Failures
-reading the service, definition or policy catalog stop writes.
+Every pass checks unchanged declarations too. Kubernetes may schedule
+additional passes with `reconciliation-interval-millis`. Failures reading
+the service, definition or policy catalog stop writes.
 
 ## Integration tests
 
 Policy catalog reads check all supported envelopes, duplicate IDs, changing
 totals and premature termination. A short page with a larger advertised total
-does not terminate the read. Failed/incomplete reads stop before mutations.
+does not terminate the read. Without `totalCount`, PACT advances by the number
+of policies returned until it receives an empty page, even when the server
+caps the requested page size. Failed/incomplete reads stop before mutations.
 PACT verifies policy/API behavior; enforcement inside HDFS/Ozone/Trino/Kafka is
 Ranger's responsibility. See [DIAGNOSTICS.md](../DIAGNOSTICS.md) for logging.
 
@@ -169,7 +185,7 @@ the service; its type is read from Ranger, so a stale `service-type` key should
 be removed rather than retained as an ignored setting.
 
 See the [shared test contract and coverage map](../TESTING.md) for unit coverage,
-including pagination, lost-write-response compensation and safe error handling.
+including pagination, lost-response recovery and safe error handling.
 Adapter errors retain HTTP status, operation and sanitized server/parser details.
 Passwords and authentication material are masked; users, resources and policies
 remain available for diagnosis.
@@ -180,7 +196,6 @@ creates a key policy, the Trino test creates a table policy, and the Kafka test
 creates a topic policy; each verifies service type, resource hierarchy,
 principal, access types, managed label, update, idempotence, and cleanup. These
 tests do not require the Ozone, Trino, or Kafka applications to be running.
-They require dedicated Ranger services with no pre-existing policies labelled
-`managed`; non-managed policies are preserved. See
+Use empty dedicated services outside disposable Compose fixtures. See
 [`INTEGRATION_TESTS.md`](../INTEGRATION_TESTS.md) for configuration and the
 local Compose setup.

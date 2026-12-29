@@ -14,6 +14,7 @@ import java.net.URLEncoder;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.function.BiPredicate;
 
 /** HTTP/JSON boundary. No automatic retries, especially after indeterminate writes. */
 public final class GrafanaHttpClient implements GrafanaClient {
@@ -46,7 +47,14 @@ public final class GrafanaHttpClient implements GrafanaClient {
     }
 
     @Override public List<GrafanaObject> objects() throws GrafanaClientException {
-        var result = new ArrayList<GrafanaObject>();
+        return objects((resource, title) -> true);
+    }
+
+    @Override public List<GrafanaObject> objects(BiPredicate<GrafanaResource, String> candidate)
+            throws GrafanaClientException {
+        var folders = new LinkedHashMap<String, String>();
+        var pending = new ArrayDeque<String>();
+        var dashboards = new ArrayList<GrafanaObject>();
         for (var kind : GrafanaResource.Kind.values()) {
             String type = kind == GrafanaResource.Kind.FOLDER ? "dash-folder" : "dash-db";
             var seen = new HashSet<String>();
@@ -60,22 +68,39 @@ public final class GrafanaHttpClient implements GrafanaClient {
                     String uid = text(node, "uid"), title = text(node, "title");
                     if (!type.equals(text(node, "type"))) throw error("Grafana search returned an unexpected resource type");
                     if (!seen.add(uid)) throw error("Duplicate Grafana search UID: " + uid);
-                    String parent;
+                    var resource = new GrafanaResource(kind, uid);
                     if (kind == GrafanaResource.Kind.FOLDER) {
-                        var detail = request("GET", "api/folders/" + encode(uid), null);
-                        if (!uid.equals(text(detail, "uid")) || !title.equals(text(detail, "title"))) {
-                            throw error("Grafana folder changed during catalog read: " + uid);
-                        }
-                        parent = optionalText(detail, "parentUid");
+                        folders.put(uid, title);
+                        if (candidate.test(resource, title)) pending.add(uid);
                     } else {
-                        parent = optionalText(node, "folderUid");
+                        String parent = optionalText(node, "folderUid");
                         if (parent.isEmpty() && optionalLong(node, "folderId") > 0) throw error("Grafana dashboard parent UID is missing: " + uid);
+                        if (!parent.isEmpty() && !folders.containsKey(parent)) throw error("Missing Grafana dashboard parent: " + parent);
+                        if (candidate.test(resource, title)) {
+                            dashboards.add(new GrafanaObject(resource, title, parent));
+                            if (!parent.isEmpty()) pending.add(parent);
+                        }
                     }
-                    result.add(new GrafanaObject(new GrafanaResource(kind, uid), title, parent));
                 }
                 shortPage = rows.size() < config.pageSize();
             }
         }
+        var result = new ArrayList<GrafanaObject>();
+        var visited = new HashSet<String>();
+        while (!pending.isEmpty()) {
+            var uid = pending.remove();
+            if (!visited.add(uid)) continue;
+            var title = folders.get(uid);
+            if (title == null) throw error("Missing Grafana folder parent: " + uid);
+            var detail = request("GET", "api/folders/" + encode(uid), null);
+            if (!uid.equals(text(detail, "uid")) || !title.equals(text(detail, "title"))) {
+                throw error("Grafana folder changed during catalog read: " + uid);
+            }
+            var parent = optionalText(detail, "parentUid");
+            if (!parent.isEmpty()) pending.add(parent);
+            result.add(new GrafanaObject(new GrafanaResource(GrafanaResource.Kind.FOLDER, uid), title, parent));
+        }
+        result.addAll(dashboards);
         return List.copyOf(result);
     }
 

@@ -5,7 +5,20 @@ the PACT application configuration, creates the controller ServiceAccount and
 cluster-wide `DataAccess` RBAC, and can install the namespaced `DataAccess`
 CRD. It does not create backend services or backend credentials.
 
+## Upgrade from chart 2.x
+
+Chart 3 requires a State Store Secret and a provisioned schema before startup.
+Keep the existing CRD identity and backend IDs. Review the
+[deployment guide](../../docs/run-14.ru.md) and render the new chart with
+your values before replacing the old writer.
+
 ## Install
+
+Prepare the [checkpoint database](../../docs/run-14.ru.md) and create a
+Secret named `pact-state-store` in the release namespace. Supply four keys
+`installationId`, `jdbcUrl`, `username` and `password`. Set
+`pact.stateStore.existingSecret` to use a different Secret. Keep the installation
+ID stable on upgrade. The pod reads the Secret through environment variables.
 
 Build and push the PACT image, then set `image.repository` and `image.tag` to
 the image available to the cluster:
@@ -15,11 +28,11 @@ helm upgrade --install pact .\charts\pact `
   --namespace pact-system `
   --create-namespace `
   --set image.repository=registry.example/pact `
-  --set image.tag=12 `
+  --set image.tag=14 `
   --values .\pact-values.yaml
 ```
 
-The chart's default image is `ghcr.io/pactproject/pact:13`. Set a repository
+The chart's default image is `ghcr.io/pactproject/pact:14`. Set a repository
 and version explicitly for the features required by your deployment.
 
 The chart installs a `DataAccess` CRD by default. Set `crd.create: false` when
@@ -39,10 +52,19 @@ The chart gives the controller cluster-wide access to the configured
 `DataAccess` resource (`get`, `list`, `watch`, `patch`) and its status
 subresource (`patch`). This is separate from Secret access.
 
+## Health probes
+
+The chart enables HTTP startup, readiness and liveness probes on the pod's
+health port (8081). It does not publish a Service. Set
+`pact.stateProvider.config.health-port` to another free port or to `"0"`
+to disable the listener and all three probes. The startup budget is five
+minutes. Review the [probe semantics](../../pact-kubernetes/README.md#controller-health)
+before interpreting a ready pod as evidence that grants were applied.
+
 ## DataAccess Error alert
 
 An optional Prometheus Operator rule alerts when a `DataAccess` has
-`status.phase: Error`. Enable it with:
+entries in `status.errors` or the legacy `status.phase: Error`. Enable it with
 
 ```yaml
 monitoring:
@@ -67,30 +89,25 @@ the DataAccess CRD and resources. Do not enable `--custom-resource-state-only`
 unless you intend to disable kube-state-metrics' other resource metrics. PACT
 does not expose a metrics endpoint; kube-state-metrics is the metric source.
 
-The generated `kube_customresource_status_phase` StateSet has `phase="Error"`
-equal to 1 only while the resource is in Error. When it becomes Ready (or
-another configured phase), Error becomes 0; when the resource is deleted, its
-series disappears. Both cases clear the alert after Prometheus observes the
-change. Kube-state-metrics Custom Resource State is feature-frozen upstream;
-check its compatibility with your installed version.
+For PACT 14, `kube_customresource_dataaccess_error_generation` records the
+observed generation for each error. The alert aggregates across backends
+and clears when the errors disappear. The legacy `kube_customresource_status_phase`
+StateSet still covers older controllers. Reload the ConfigMap in kube-state-metrics
+when upgrading. This rule covers declaration diagnostics only. Monitor controller
+logs separately for failed backend operations, including final cleanup.
 
 ## PACT configuration
 
 The chart creates a ConfigMap from `pact.stateProvider.config` and
 `pact.backends`. Periodic reconciliation is disabled by default (`"0"`). The
 example below enables a full current-state pass every five minutes, serially
-with resource events; informer resync is a separate setting. The optional
-`reconciliation-backends` key takes a comma-separated list of configured
-backend IDs. It selects which participating instances to force when their
-state is unchanged. Omit it to force all participating instances or set it to
-`""` to run periodic source reads and reconcile changes and retries only.
+with resource events. Each pass includes all participating instances.
 
 ```yaml
 pact:
   stateProvider:
     config:
       reconciliation-interval-millis: "300000"
-      reconciliation-backends: "analytics-db"
       informer-resync-millis: "5000"
       informer-start-timeout-seconds: "30"
       status-retry-delays-millis: "100,200,400"

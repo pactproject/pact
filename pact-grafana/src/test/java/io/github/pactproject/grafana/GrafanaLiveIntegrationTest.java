@@ -1,9 +1,9 @@
 package io.github.pactproject.grafana;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.*;
 import io.github.pactproject.api.*;
-import io.github.pactproject.api.exception.BackendOperationException;
-import io.github.pactproject.core.PactCore;
 import io.github.pactproject.filesystem.FileSystemStateProvider;
 import io.github.pactproject.grafana.api.*;
 import io.github.pactproject.grafana.client.GrafanaHttpClient;
@@ -80,31 +80,30 @@ class GrafanaLiveIntegrationTest {
 
     @Test void recreatedDashboardTitleNeedsFreshPreparationAndRevokesTheReplacement() throws Exception {
         var counted = new ForwardingClient(nativeClient);
-        var backend = new GrafanaBackend("monitoring", counted);
+        var backend = new UnitSession(new GrafanaUnits("monitoring", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), counted));
         var desired = state(access(principal, Map.of("folderUid", nestedUid, "dashboard", "CPU / Usage"), "View"));
-        var pending = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         String oldUid = dashboardUid;
         assertEquals(200, call("DELETE", "api/dashboards/uid/" + oldUid, null, admin).statusCode());
         dashboardUid = "pact-recreated-" + UUID.randomUUID().toString().substring(0, 12);
         createDashboard(dashboardUid, nestedUid);
         nativeClient.replacePermissions(dashboard(dashboardUid), List.of());
         assertDenied(dashboardUid);
-        assertThrows(io.github.pactproject.api.exception.ValidationException.class, pending::apply);
         assertEquals(0, counted.writes);
-        assertThrows(io.github.pactproject.api.exception.ValidationException.class,
+        assertThrows(io.github.pactproject.spi.BackendException.class,
                 () -> backend.apply(state(access(principal, Map.of("dashboardUid", oldUid), "View"))));
-        backend.prepareTransaction(PactState.empty(), desired).apply();
+        backend.apply(desired);
         assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
         assertEquals(404, call("GET", "api/dashboards/uid/" + oldUid, null, admin).statusCode());
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertDenied(dashboardUid);
     }
 
     @Test void recreatedLoginGetsOnlyFreshlyResolvedUserAclAndNeverUsesPreparedOldId() throws Exception {
         var counted = new ForwardingClient(nativeClient);
-        var backend = new GrafanaBackend("monitoring", counted);
+        var backend = new UnitSession(new GrafanaUnits("monitoring", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), counted));
         var desired = state(access(principal, Map.of("dashboardUid", dashboardUid), "View"));
-        var pending = backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         long oldId = userId;
         assertEquals(200, call("DELETE", "api/admin/users/" + oldId, null, admin).statusCode());
         password = UUID.randomUUID().toString();
@@ -112,13 +111,12 @@ class GrafanaLiveIntegrationTest {
                 "login", principal, "password", password)).path("id").asLong();
         assertNotEquals(oldId, userId);
         readerAuth = basic(principal, password);
-        assertThrows(io.github.pactproject.api.exception.ValidationException.class, pending::apply);
         assertEquals(0, counted.writes);
         assertDenied(dashboardUid);
-        backend.prepareTransaction(PactState.empty(), desired).apply();
+        backend.apply(desired);
         assertEquals(List.of(GrafanaPermission.user(userId, 1)), nativeClient.permissions(dashboard(dashboardUid)));
         assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertDenied(dashboardUid);
     }
 
@@ -139,7 +137,7 @@ class GrafanaLiveIntegrationTest {
                 """.formatted(principal, principal));
         var provider = new FileSystemStateProvider(file);
         var counted = new ForwardingClient(nativeClient);
-        try (var core = new PactCore(List.of(new GrafanaBackend("monitoring", counted)))) {
+        try (var core = new UnitSession(new GrafanaUnits("monitoring", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), counted))) {
             core.apply(provider.load());
             assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
             assertFalse(json.readTree(call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).body()).path("meta").path("canEdit").asBoolean());
@@ -161,9 +159,9 @@ class GrafanaLiveIntegrationTest {
         }
     }
 
-    @Test void folderInheritanceAndRealLostWriteCompensationRespectPreviousDeclaration() throws Exception {
+    @Test void folderInheritanceAndRealLostWriteRetryRespectPreviousDeclaration() throws Exception {
         var fault = new ForwardingClient(nativeClient);
-        var backend = new GrafanaBackend("monitoring", fault);
+        var backend = new UnitSession(new GrafanaUnits("monitoring", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), fault));
         var previous = state(access(principal, Map.of("folderUid", folderUid), "View"));
         backend.apply(previous);
         assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
@@ -171,18 +169,18 @@ class GrafanaLiveIntegrationTest {
         nativeClient.replacePermissions(dashboard(dashboardUid), List.of());
         assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
         var desired = state(access(principal, Map.of("dashboardUid", unrelatedUid), "Edit"));
-        var transaction = backend.prepareTransaction(previous, desired);
+        backend.preview(desired);
         fault.failAt = fault.writes + 2;
-        assertThrows(BackendOperationException.class, transaction::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(200, call("GET", "api/dashboards/uid/" + unrelatedUid, null, readerAuth).statusCode());
-        transaction.rollback();
+        backend.apply(previous);
         assertEquals(List.of(GrafanaPermission.user(userId, 1)), nativeClient.permissions(folder(folderUid)));
         assertTrue(nativeClient.permissions(dashboard(unrelatedUid)).isEmpty());
         assertDenied(unrelatedUid);
         assertEquals(200, call("GET", "api/dashboards/uid/" + dashboardUid, null, readerAuth).statusCode());
-        backend.prepareTransaction(previous, desired).apply();
+        backend.apply(desired);
         assertDenied(dashboardUid);
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+        backend.apply(PactState.empty());
         assertDenied(unrelatedUid);
     }
 

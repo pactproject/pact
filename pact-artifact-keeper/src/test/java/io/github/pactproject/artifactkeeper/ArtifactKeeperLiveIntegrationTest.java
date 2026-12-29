@@ -1,9 +1,10 @@
 package io.github.pactproject.artifactkeeper;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.pactproject.api.Access;
-import io.github.pactproject.api.BackendTransaction;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
@@ -45,7 +46,7 @@ class ArtifactKeeperLiveIntegrationTest {
                 : type.equals("system") ? "00000000-0000-0000-0000-000000000000" : UUID.randomUUID().toString();
         Map<String, Value> conditions = Map.of("allowed_cidrs", Value.set(Set.of(
                         Value.string("10.0.0.0/8"), Value.string("2001:db8::/32"))));
-        var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         var desired = typedState(required("PACT_IT_ARTIFACT_KEEPER_USER"), "user", type, targetId,
                 Set.of("read"), conditions);
         try {
@@ -83,7 +84,7 @@ class ArtifactKeeperLiveIntegrationTest {
                     "name", "pact-it-" + UUID.randomUUID(), "description", "PACT permission test"))).path("id").asText();
             principal = groupId;
         }
-        var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         var desired = typedState(principal, principalType, "repository",
                 repositoryId(client, required("PACT_IT_ARTIFACT_KEEPER_REPOSITORY")), Set.of("read"), Map.of());
         try {
@@ -120,7 +121,7 @@ class ArtifactKeeperLiveIntegrationTest {
         String name = "pact-it-named-group-" + UUID.randomUUID();
         String id = apiJson(config, "POST", "/api/v1/groups", MAPPER.valueToTree(Map.of("name", name)))
                 .path("id").asText();
-        var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         try {
             var desired = namedState(name, "group", Map.of("type", "group", "name", name));
             backend.apply(desired);
@@ -145,7 +146,7 @@ class ArtifactKeeperLiveIntegrationTest {
         String name = "PACT named project " + UUID.randomUUID();
         String id = apiJson(config, "POST", "/api/v1/projects", MAPPER.valueToTree(Map.of("key", key, "name", name)))
                 .path("id").asText();
-        var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         try {
             backend.apply(namedState(required("PACT_IT_ARTIFACT_KEEPER_USER"), "user", Map.of("type", "project", "name", name)));
             var grant = client.getPermissions().getFirst();
@@ -170,7 +171,7 @@ class ArtifactKeeperLiveIntegrationTest {
                 "key", repository, "name", displayName, "format", "generic", "repo_type", "local", "is_public", false));
         repositoryConfig.put("versioning_enabled", true);
         apiJson(config, "POST", "/api/v1/repositories", MAPPER.valueToTree(repositoryConfig));
-        var backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         String path = "org/app.jar";
         try {
             var repositoryId = repositoryId(client, repository);
@@ -224,7 +225,7 @@ class ArtifactKeeperLiveIntegrationTest {
                 principal, new Resource("company-registry", Map.of("name", repository)),
                 Map.of("permissions", Value.set(Set.of(Value.string("read"))))
         )).collect(Collectors.toSet()));
-        var backend = new ArtifactKeeperBackend("company-registry", client, config.apiProfile());
+        var backend = new UnitSession(new ArtifactKeeperUnits("company-registry", config, client));
         try {
             backend.apply(desired);
             var grants = client.getPermissions();
@@ -274,14 +275,13 @@ class ArtifactKeeperLiveIntegrationTest {
                         "Configured integration-test repository must already exist"
                 ));
 
-        ArtifactKeeperBackend backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        UnitSession backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         PactState initial = state(username, repositoryName, Set.of("read"));
         PactState updated = state(username, repositoryName, Set.of("read", "write"));
-        BackendTransaction create = backend.prepareTransaction(PactState.empty(), initial);
-        BackendTransaction update = null;
+        backend.preview(initial);
 
         try {
-            create.apply();
+            backend.apply(initial);
             assertPermission(
                     client.getPermissions(),
                     userId,
@@ -290,8 +290,7 @@ class ArtifactKeeperLiveIntegrationTest {
                     Set.of("read")
             );
 
-            update = backend.prepareTransaction(initial, updated);
-            update.apply();
+            backend.apply(updated);
             assertPermission(
                     client.getPermissions(),
                     userId,
@@ -313,10 +312,7 @@ class ArtifactKeeperLiveIntegrationTest {
             assertTrue(client.getPermissions().isEmpty());
         }
         finally {
-            if (update != null) {
-                update.rollback();
-            }
-            create.rollback();
+            backend.apply(PactState.empty());
         }
 
         assertTrue(
@@ -347,14 +343,13 @@ class ArtifactKeeperLiveIntegrationTest {
                 "key", repositoryName, "name", repositoryName,
                 "format", "maven", "repo_type", "local", "is_public", false
         ))).path("id").asText();
-        ArtifactKeeperBackend backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        UnitSession backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         PactState desired = state(username, repositoryName, Set.of("read"));
-        BackendTransaction transaction =
-                backend.prepareTransaction(PactState.empty(), desired);
+        backend.preview(desired);
         String tokenPath = null;
 
         try {
-            transaction.apply();
+            backend.apply(desired);
             String userId = client.getUsers().stream()
                     .filter(user -> user.username().equals(username))
                     .map(user -> user.id())
@@ -384,7 +379,7 @@ class ArtifactKeeperLiveIntegrationTest {
                     "/api/v1/repositories/" + repositoryName, null).statusCode(),
                     "Service-account grant must allow reading a private repository");
 
-            transaction.rollback();
+            backend.apply(PactState.empty());
             int denied = apiRequest(config, accountToken, "GET",
                     "/api/v1/repositories/" + repositoryName, null).statusCode();
             assertTrue(denied == 403 || denied == 404,
@@ -392,7 +387,7 @@ class ArtifactKeeperLiveIntegrationTest {
         }
         finally {
             try {
-                transaction.rollback();
+                backend.apply(PactState.empty());
             }
             finally {
                 try {
@@ -452,7 +447,7 @@ class ArtifactKeeperLiveIntegrationTest {
                         repository -> repository.id()
                 ));
 
-        ArtifactKeeperBackend backend = new ArtifactKeeperBackend("registry", client, config.apiProfile());
+        UnitSession backend = new UnitSession(new ArtifactKeeperUnits("registry", config, client));
         PactState desired = new PactState(repositories.stream()
                 .map(repository -> new Access(
                         username,

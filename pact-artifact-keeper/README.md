@@ -1,5 +1,31 @@
 # PACT Artifact Keeper backend
 
+## PACT 14 unit execution
+
+`ArtifactKeeperBackendFactory.create` creates the unit backend. Pass the current declarations for one configured backend ID, one
+`Declaration<PactState>` per source. The single `permissions` unit owns the
+entire permission collection. Each pass rechecks the live permission collection.
+Merge overlapping accesses across sources before
+diffing. Explicit identities, empty declarations, empty resource scopes and
+missing or empty action sets fail validation. Replace empty access rules with
+explicit grants or deliberately remove the source after reviewing cleanup.
+
+An empty source list without history does nothing. The admin token must be
+able to read the local peer UUID from GET /api/v1/peers/identity. After
+adoption, an empty list revokes all permissions including unmanaged rows,
+even if the first write was interrupted.
+Accounts survive. Release the checkpoint only after a fresh read confirms
+cleanup. A selector with no matches still participates in the authoritative
+diff under the existing selector rules.
+
+Preview, validation, apply and verification each share one catalog per pass
+across all sources. Preview counts physical permission writes and missing
+service accounts. Apply accepts the whole permission batch at begin, then
+reads the service again only if changes were needed. A failure or lost acknowledgement during apply leaves
+accepted participation. Reconcile fresh input and live permissions on retry.
+Only participation is persisted. Keep a single writer and a stable physical
+endpoint per ID. Readback checks permissions, not effective content access.
+
 `pact-artifact-keeper` reconciles Artifact Keeper permissions for all target
 types, including `repository`, `artifact`, `project`, `group`, `system`, and
 `global`. Its configured backend instance is the authoritative source of
@@ -62,7 +88,7 @@ and may only grant `read` on repository or project targets.
 
 Optional `allowed_cidrs: [...]` directly in the
 access entry restricts a grant by client IP. PACT preserves this restriction when
-reading, diffing, creating, and compensating grants. Empty CIDR lists, malformed
+reading, diffing, creating, and retrying grants. Empty CIDR lists, malformed
 CIDRs, unknown access attributes, and conflicting CIDR restrictions for the same
 principal and target are rejected. Nested `conditions` is not accepted in Artifact
 Keeper declarations. Anonymous and IP-restricted desired grants require `current`.
@@ -176,22 +202,13 @@ repository name fails validation before any permission or account writes,
 including orphan deletion. An unmatched repository name contributes no desired
 grants. Failed or incomplete catalog reads
 also stop reconciliation; they are never interpreted as an empty catalog.
-This fixes the earlier behavior where one orphan repository grant stopped
-preparation of the entire Artifact Keeper backend, including unrelated cleanup.
-Rollback reapplies the previous declaration using current references; it does
-not recreate the deleted repository or restore its orphan permissions.
-
-External recreation alone does not trigger reconciliation. After successful
-startup, ordinary core calls skip equal declarations, and Kubernetes informer resync does not
-periodically re-resolve repository names or retry these reference failures.
-Correct missing required references before forcing reconciliation. Once the
-repository exists, changing the declaration or restarting PACT can trigger a
-fresh match. Restart can fail while a required reference is missing. Kubernetes
-can complete DataAccess deletion while Artifact Keeper cleanup is still pending.
+Each pass re-resolves names against the current catalog. Replacing a
+repository outside PACT does not itself trigger a pass. Kubernetes can
+complete deletion while permission cleanup is still pending.
 
 Kubernetes can enable `reconciliation-interval-millis` (default `0`, disabled).
 Each periodic pass reads current source and Secrets and re-resolves names through
-the normal backend transaction path. A same-key replacement is then repaired
+the unit for this instance. A same-key replacement is then repaired
 without a spec change or restart, including overlapping DataAccess declarations.
 Missing required references, ambiguous exact matches and incomplete catalogs prevent writes;
 the next interval retries. An explicit old UUID never follows the replacement.
@@ -203,13 +220,11 @@ repository ID. Wait for the old DataAccess to disappear before recreating the
 same Kubernetes name. Backend cleanup runs asynchronously after deletion.
 A declaration pinned to the old repository ID must be updated to the new ID.
 
-If another DataAccess still requests exactly the same accesses, deleting and
-recreating just one leaves the aggregate unchanged. Core skips that equal state,
-so this sequence does not repair external recreation. Restart PACT for startup
-reconciliation, or make a real change to the aggregate desired access state.
+If another DataAccess still requests the same permissions, removing just
+one retains access. The next pass also checks for repository replacement.
 
 Regression tests cover stable-ID rename, keys equal to another target's UUID,
-duplicate orphan grants, preflight/apply changes and compensation/retry. A live
+duplicate orphan grants, preflight/apply changes and retry. A live
 enforcement scenario deletes/recreates a private repository under the same key,
 verifies a new ID and denied downloads before repair, then checks startup repair,
 name/ID equivalence and revocation. Fake tests force orphan rows independently of
@@ -261,6 +276,15 @@ Service-account creation uses
 `POST /api/v1/service-accounts` with `{"name":"build"}` and returns the account's
 `id` and `username` (`svc-build`). The create response does not need an
 `is_service_account` field because the endpoint establishes its type.
+PACT checks the returned username and ID before granting permissions. It
+rejects an empty ID, an ID already present in the catalog or another newly
+ensured account, and a response for a different username. A created account
+can remain after a failed response check. The next pass reads the catalog again.
+
+For an already tracked scope with a matching live permission set, PACT reads the
+catalog once and checks the source checkpoint before returning. A change to
+the service after that read is detected on the next reconciliation. New scopes,
+changes and final cleanup still re-read the catalog after beginning the unit.
 
 Artifact Keeper 1.11.1 validates the principal type against account metadata on
 permission writes: `user` cannot name a service account. Previously stored
@@ -283,10 +307,8 @@ Apply reloads actual state and rechecks references before permission writes,
 because successful preparation cannot prevent concurrent catalog changes.
 Explicit identities fail with a checked not-implemented validation error;
 access-driven creation of absent `svc-*` service accounts remains supported.
-Reconciliation retains the normal PACT transaction model: `pact-core` invokes
-compensation after a failure, and this backend restores the previous desired
-grants through the same profile. Compensation does not delete created accounts
-and can itself fail if the external API remains unavailable or denies writes.
+After a lost response the next pass reads the permission collection again
+and applies current grants. Accounts survive removal of permissions.
 
 ### Permission JSON contract
 
@@ -328,7 +350,7 @@ CI and opt-in live tests cover Artifact Keeper 1.11.1,
 including service-account creation, repeated reconciliation, grant revocation,
 and actual access to a private repository with a service-account token. Unit
 tests also cover stored user-typed service-account grant normalization and
-compensation after a partially applied change. The live test deletes its private repository and revokes its
+retry after a partially applied change. The live test deletes its private repository and revokes its
 test token, retaining only the uniquely named service account. See
 [integration instructions](../INTEGRATION_TESTS.md). Run the tests against the
 actual deployed release before expanding compatibility claims. The permission
@@ -362,7 +384,7 @@ and immediate revocation. In 1.11.1, an artifact-only grant does **not** allow
 downloads from a private repository: the content route still requires a
 repository/project grant. A characterization test preserves this distinction.
 Another test injects a real HTTP failure after a successful permission deletion
-and verifies core compensation restores actions, principal, target and CIDRs.
+and checks convergence on retry with current permissions and CIDRs.
 The Kubernetes E2E additionally checks named YAML and persisted state across
 two controller JVMs. See the integration instructions for the disposable stack.
 

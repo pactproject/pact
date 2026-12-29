@@ -8,6 +8,39 @@ and reconciles each backend to match.
 PACT is designed to be extensible, stateless in its desired-state model, and
 precise about what it manages in each backend.
 
+### PACT 14 development
+
+Application and preview require `stateStore`. Follow the
+[startup and migration guide](docs/run-14.ru.md) before upgrading from PACT 12.
+Rebuild all plugins against the PACT 14 API.
+[UnitEngine](pact-core/README.md) connects two independent Java contracts.
+Backend plugins use [pact-spi](pact-spi/src/main/java/io/github/pactproject/spi)
+for typed units, preview, validation and application. Storage adapters implement
+[UnitStore](pact-core-api/src/main/java/io/github/pactproject/core/api/UnitStore.java)
+with versioned opaque payloads. [pact-store](pact-store/README.md) implements
+this contract on PostgreSQL. There is no automatic schema or status migration.
+
+All five backend plugins expose [BackendFactory](pact-api/src/main/java/io/github/pactproject/api/BackendFactory.java)
+through their existing ServiceLoader registrations. Java callers can use
+`create(id, config)` and pass a complete list of `Declaration<PactState>`
+to the engine. Each entry describes one source restricted to that instance.
+An empty list means confirmed source absence. Never pass an empty list on
+read failure. Check the plugin README for scope and migration limits.
+
+To check a packaged installation with JDK 21, run from the project root
+`java --enable-preview --source 21 -cp "/dist/lib/*" integration/scripts/CheckUnitFactories.java /dist/plugins`.
+This test loads all five backend JARs and checks unused instances without
+connecting to any target. The in-memory store is only for tests.
+
+The isolation goal is to change a policy rule and verify it locally in one
+module. Run `mvn -pl pact-postgresql-policy test` for direct ACL decisions.
+The existing PostgreSQL plugin also uses this module. Include its JAR on the
+runtime classpath when assembling a distribution manually.
+
+Run `python integration/scripts/check-module-isolation.py` with JDK 21 to
+compile the production sources of each contract and the ACL module separately
+with only `java.base` on an empty classpath.
+
 ## How it works
 
 ```text
@@ -20,33 +53,15 @@ Declarative source of truth
   Backend Backend Backend
 ```
 
-A state provider supplies the desired set of access declarations. PACT's core
-groups them by backend, detects which backend states changed, and delegates
-translation and reconciliation to the corresponding plugins.
+A provider groups current declarations by configured backend ID. Each backend
+splits its work into units. Each pass checks live permissions, including when
+the source is unchanged. Successful units remain applied if a peer fails.
+The next pass retries using current declarations. There is no cross-backend
+rollback.
 
-The source of truth remains authoritative; PACT is not a separate database of
-desired access. PACT may keep runtime state and applied-state snapshots to
-calculate changes, recover across restarts, and process events. That state is
-reconstructable from the configured source of truth rather than an independent
-record that operators must maintain.
-
-When a transition touches multiple backends, PACT prepares backend
-transactions and attempts compensating rollback if an apply fails. This
-reduces partial changes, but cannot guarantee atomicity across independent
-external systems.
-
-Rollback restores the previous agreed declaration. If compensation itself
-fails, the next reconciliation applies the current source declaration, even
-when it equals the previously agreed state or is empty, and includes all
-possibly affected scopes in cleanup. This recovery context currently exists
-only in core memory and is lost on restart. After startup, the first successful
-reconciliation reapplies the current declaration to every backend represented
-in current or restored state, even when those declarations are equal. Unused
-configured backends are not sent an empty state. Later unchanged backend states
-are skipped unless Kubernetes periodic reconciliation forces them. Its optional
-`reconciliation-backends` setting selects which instance IDs to force. Startup repair
-is limited to scopes recoverable from current/restored declarations and backend
-configuration; it cannot recover an attempted scope known only to the lost process.
+PostgreSQL checkpoints retain bindings and cleanup scope across restarts.
+Back up this database and keep the installation ID stable. After a declaration
+disappears, its former targets may only be known from these checkpoints.
 
 ## Design principles
 
@@ -77,8 +92,8 @@ dependencies are loaded from the configured plugins directory.
 
 The backend plugin authoring guide is
 [`BACKEND_DEVELOPMENT.md`](BACKEND_DEVELOPMENT.md). The extension points are
-`BackendFactory` / `Backend` and `StateProviderFactory` / `StateProvider` in
-`pact-api`.
+`BackendFactory` and `StateProviderFactory` in `pact-api`. Backends implement
+`pact-spi` contracts. Managed providers implement `UnitStateProvider`.
 
 ### Principals and connection credentials have separate responsibilities
 
@@ -98,11 +113,14 @@ provide them through the deployment's secret/configuration mechanism.
 | Module | Purpose |
 | --- | --- |
 | `pact-api` | Shared plugin interfaces and access-state model |
-| `pact-core` | Groups desired state by backend and coordinates reconciliation and rollback |
+| `pact-spi` | Backend, reconciliation and typed unit contracts |
+| `pact-core-api` | Checkpoint store contract |
+| `pact-store` | PostgreSQL checkpoint storage |
+| `pact-core` | Runs independent units and records checkpoints |
 | `pact-app` | Loads configuration and plugins, then runs PACT |
 | `pact-filesystem` | Reads a YAML snapshot as desired state |
 | `pact-kubernetes` | Watches `DataAccess` custom resources and reconciles their combined state |
-| `pact-ranger` | Compiles access into managed policies for a configured Apache Ranger service |
+| `pact-ranger` | Reconciles all policies in a configured Apache Ranger service |
 | `pact-artifact-keeper` | Reconciles Artifact Keeper permissions for all target types ([scope and compatibility](pact-artifact-keeper/README.md)) |
 | `pact-postgresql` | Reconciles PostgreSQL object privileges, explicit object ownership, declared role identities, direct role memberships, and selected `dblink_fdw` / foreign-server USAGE grants |
 | `pact-elasticsearch` | Reconciles Elasticsearch 9 native users, index/cluster privileges and existing role assignments |
@@ -127,6 +145,11 @@ more backend instances. The `id` is the name declarations use to route access;
 plugin.
 
 ```yaml
+stateStore:
+  installationId: example
+  jdbcUrl: jdbc:postgresql://store:5432/checkpoints
+  username: writer
+  password: "${PACT_STORE_PASSWORD}"
 stateProvider:
   type: filesystem
   config:
@@ -164,10 +187,10 @@ Run the application with the config path and plugins directory:
 pact-app <config> <plugins-directory>
 ```
 
-### Preview PostgreSQL policy
+### Preview backend policy
 
 Use the `pact-preview` subcommand with the same configuration, plugin directory
-and Kubernetes credentials as the controller. Select one PostgreSQL backend
+and Kubernetes credentials as the controller. Select one backend
 by its configured ID. Repeat `--upsert` to add or replace DataAccess manifests
 by namespace and name, or `--delete` to remove resources from the proposed
 aggregate. With no edits, the preview compares the live catalog against the
@@ -180,15 +203,14 @@ java --enable-preview -cp '/opt/pact/lib/*' io.github.pactproject.app.Main \
 ```
 
 In the PACT container, pass arguments starting with `pact-preview` to the
-existing entrypoint. The command reads Kubernetes source and PostgreSQL
+existing entrypoint. The command reads Kubernetes source and backend
 catalogs without starting the controller, changing DataAccess resources or
-status, or applying policy. Filesystem configurations and backends without
-preview support are rejected. The JSON report covers the selected backend and
-includes the observation window, source resource versions, current and proposed
-database scope, grant and ownership snapshots, and ordered SQL where the plan is
-complete. An incomplete report omits SQL and exits with status 1. See the
-PostgreSQL preview limitations before interpreting the report.
-[PostgreSQL plugin](pact-postgresql/README.md#testing).
+status, or applying policy. Filesystem preview reads its configured snapshot without overlays.
+The CLI prints a heading for each unit followed by plugin text or `No changes.`.
+Exit status 0 means the observation succeeded, including previews with warnings.
+Observation failures return 1 and invalid arguments return 2. Use the HTTP API
+for JSON with source metadata and observation times. Treat any SQL as a forecast.
+[PostgreSQL plugin](pact-postgresql/README.md#read-only-sql-preview).
 
 Agents can submit inline DataAccess edits to a loopback HTTP service that uses
 the same planner. [Preview HTTP API](docs/pact-preview-api.md)
@@ -198,12 +220,12 @@ the same planner. [Preview HTTP API](docs/pact-preview-api.md)
 The PostgreSQL plugin in this tree reconciles direct ACLs across grantors
 in databases referenced by current declarations. It requires a superuser
 connection. Declare every required managed direct grant, including `PUBLIC`
-grants, before enabling reconciliation. Removing the last current reference
-releases the database with its existing ACLs and owners.
+grants, before enabling reconciliation. Removing the last reference triggers cleanup in the confirmed database.
+Roles and owners remain in place.
 [PostgreSQL backend](pact-postgresql/README.md)
 
-Elasticsearch defaults to `reconciliation-mode: authoritative`. Use the
-explicit `managed` mode to preserve foreign role assignments.
+Elasticsearch owns the full role list of every adopted native user, including
+identity-only users. Declare all required shared roles before adoption.
 [Elasticsearch backend](pact-elasticsearch/README.md)
 
 Explicit Kubernetes identities default to `ensure: true`; set `false` to require
@@ -300,7 +322,7 @@ Artifact Keeper, PostgreSQL and Elasticsearch backends against disposable servic
 Elasticsearch checks real read/write operations, privilege updates, an unrelated
 index boundary and empty-state revocation through the same application instance.
 The Grafana plugin has a separate focused suite for real folder/dashboard
-authorization, both provider declaration paths, revocation and compensation;
+authorization, both provider declaration paths, revocation and retry;
 it is also included in the Compose backend live-test runner. See the
 [Grafana backend README](pact-grafana/README.md) for the existing-user prerequisite,
 exact name/UID selectors and authoritative ACL scope.

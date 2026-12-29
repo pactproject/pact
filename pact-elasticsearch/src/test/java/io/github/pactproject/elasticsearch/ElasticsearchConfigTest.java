@@ -29,22 +29,22 @@ class ElasticsearchConfigTest {
         assertEquals(URI.create("https://search.example:9200"),
                 config.endpoint());
         assertEquals("require", config.principalMode());
-        assertEquals(ElasticsearchReconciliationMode.AUTHORITATIVE, config.reconciliationMode());
-        assertEquals(ElasticsearchReconciliationMode.AUTHORITATIVE,
-                new ElasticsearchConfig(config.endpoint(), "pact", "secret", null, "require").reconciliationMode());
         assertTrue(!config.toString().contains("secret"));
     }
 
     @Test
-    void readsAuthoritativeModeAndCaAndRejectsTyposBeforeConnecting() {
+    void readsCaAndRejectsRemovedModeAndTyposBeforeConnecting() {
         var values = new java.util.HashMap<>(Map.of("endpoint", "https://localhost:9200", "api-key", "key",
-                "reconciliation-mode", "authoritative", "ca-certificate", "/certificates/ca.crt"));
+                "ca-certificate", "/certificates/ca.crt"));
         var config = ElasticsearchConfig.from(values);
-        assertEquals(ElasticsearchReconciliationMode.AUTHORITATIVE, config.reconciliationMode());
         assertEquals(java.nio.file.Path.of("/certificates/ca.crt"), config.caCertificate());
-        values.put("reconciliation-mode", "authoratative");
-        assertThrows(IllegalArgumentException.class, () -> ElasticsearchConfig.from(values));
-        values.put("reconciliation-mode", "managed");
+        for (String mode : java.util.List.of("authoritative", "managed", "authoratative")) {
+            values.put("reconciliation-mode", mode);
+            var failure = assertThrows(IllegalArgumentException.class,
+                    () -> new ElasticsearchBackendFactory().create("west", values));
+            assertTrue(failure.getMessage().contains("reconciliation-mode"));
+        }
+        values.remove("reconciliation-mode");
         values.put("endpoint", "http://localhost:9200");
         assertThrows(IllegalArgumentException.class, () -> ElasticsearchConfig.from(values));
         values.put("endpoint", "https://localhost:9200");

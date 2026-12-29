@@ -19,7 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** Runs apply and cleanup with the same core, retaining its previous state. */
+/** Runs apply and cleanup with the same core, using persistent checkpoints. */
 class PactE2E {
     public static void main(String[] args) throws Exception {
         Path template = Path.of(args[0]);
@@ -57,7 +57,7 @@ class PactE2E {
                     application.run();
                     assertPostgresDirectAclCount(0, "empty privileges while the database remains referenced");
 
-                    // Reapply, then remove the final reference. vNext releases this database without revoking its ACL.
+                    // Reapply, then remove the final reference. The checkpoint retains cleanup scope.
                     Files.writeString(state, readState);
                     application.run();
                     assertPostgresDirectAclCount(1, "reapplied PostgreSQL grant");
@@ -73,8 +73,8 @@ class PactE2E {
             }
             elasticsearch.assertRevoked();
             System.out.println("Elasticsearch filesystem E2E: read, write update, scope boundary and revocation verified");
-            assertPostgresDirectAclCount(1, "released PostgreSQL database scope");
-            System.out.println("PostgreSQL filesystem E2E: in-scope revocation and release without revocation verified");
+            assertPostgresDirectAclCount(0, "final PostgreSQL reference removal");
+            System.out.println("PostgreSQL filesystem E2E: in-scope revocation and final-reference cleanup verified");
         }
         finally {
             cleanupPostgresFixture();

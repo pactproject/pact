@@ -2,5 +2,5 @@ apiVersion: v2
 name: pact
 description: PACT Kubernetes access reconciliation controller
 type: application
-version: 2.0.0
-appVersion: "13"
+version: 3.0.0
+appVersion: "14"

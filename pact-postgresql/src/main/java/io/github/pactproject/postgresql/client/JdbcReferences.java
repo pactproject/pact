@@ -13,6 +13,15 @@ import java.util.Set;
 final class JdbcReferences {
     private JdbcReferences() { }
 
+    static final class MissingRole extends SQLException {
+        final String role;
+
+        MissingRole(String role) {
+            super("PostgreSQL reference does not exist: role '" + role + "'");
+            this.role = role;
+        }
+    }
+
     static void identities(Connection connection, Set<Identity> identities) throws SQLException {
         identityLogins(connection, identities, false);
     }
@@ -96,7 +105,7 @@ final class JdbcReferences {
             names.free();
         }
         for (String role : required) {
-            if (!found.contains(role)) throw new SQLException("PostgreSQL reference does not exist: role '" + role + "'");
+            if (!found.contains(role)) throw new MissingRole(role);
         }
     }
 

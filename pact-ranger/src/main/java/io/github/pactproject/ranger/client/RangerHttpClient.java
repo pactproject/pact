@@ -89,11 +89,28 @@ public final class RangerHttpClient implements RangerClient {
     @Override
     public String getServiceType(String serviceName)
             throws RangerClientException {
-        JsonNode service = request(
+        return serviceType(serviceName, service(serviceName));
+    }
+
+    @Override public Service getService(String name) throws RangerClientException {
+        JsonNode service = service(name);
+        JsonNode id = service.path("id");
+        if (!id.isIntegralNumber() || !id.canConvertToLong() || id.asLong() < 1
+                || !name.equals(service.path("name").textValue())) {
+            throw new RangerClientException("Ranger service identity missing or inconsistent");
+        }
+        return new Service(id.asLong(), serviceType(name, service), service.path("guid").textValue());
+    }
+
+    private JsonNode service(String serviceName) throws RangerClientException {
+        return request(
                 "GET",
                 "public/v2/api/service/name/" + encode(serviceName),
                 null
         );
+    }
+
+    private static String serviceType(String serviceName, JsonNode service) throws RangerClientException {
         JsonNode type = service.get("type");
         if (type == null || !type.isTextual() || type.asText().isBlank()) {
             throw new RangerClientException(
@@ -162,8 +179,8 @@ public final class RangerHttpClient implements RangerClient {
             if (totalCount >= 0 && (startIndex > totalCount || (policies.isEmpty() && startIndex < totalCount))) {
                 throw new RangerClientException("Ranger policy catalog is incomplete or inconsistent");
             }
-            if ((totalCount >= 0 && startIndex == totalCount)
-                    || (totalCount < 0 && policies.size() < pageSize)) {
+            // A server-side page cap can produce short pages before the end.
+            if (totalCount >= 0 ? startIndex == totalCount : policies.isEmpty()) {
                 return List.copyOf(result);
             }
         }

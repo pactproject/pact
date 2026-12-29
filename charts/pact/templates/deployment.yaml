@@ -48,8 +48,32 @@ spec:
           args:
             - /etc/pact/config.yaml
             - /opt/pact/plugins
-          {{- with .Values.extraEnv }}
+          {{- $port := int (index .Values.pact.stateProvider.config "health-port") }}
+          {{- if $port }}
+          ports:
+            - name: health
+              containerPort: {{ $port }}
+          startupProbe:
+            httpGet: {path: /startup, port: health}
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: {path: /ready, port: health}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /live, port: health}
+            periodSeconds: 10
+            failureThreshold: 6
+          {{- end }}
           env:
+          {{- range $key, $var := dict "installationId" "INSTALLATION_ID" "jdbcUrl" "JDBC_URL" "username" "USERNAME" "password" "PASSWORD" }}
+            - name: PACT_STORE_{{ $var }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "pact.stateStore.existingSecret is required" $.Values.pact.stateStore.existingSecret | quote }}
+                  key: {{ $key }}
+          {{- end }}
+          {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
           {{- end }}
           securityContext:

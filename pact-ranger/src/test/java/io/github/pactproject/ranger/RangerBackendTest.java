@@ -1,13 +1,17 @@
 package io.github.pactproject.ranger;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.pactproject.api.Access;
-import io.github.pactproject.api.BackendTransaction;
 import io.github.pactproject.api.PactState;
 import io.github.pactproject.api.Resource;
 import io.github.pactproject.api.value.Value;
+import io.github.pactproject.core.InMemoryUnitStore;
+import io.github.pactproject.core.UnitEngine;
+import io.github.pactproject.spi.Declaration;
 import io.github.pactproject.ranger.api.RangerClient;
 import org.junit.jupiter.api.Test;
 
@@ -24,32 +28,120 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class RangerBackendTest {
     @Test
-    void recreatedPolicyUsesCurrentPhysicalIdAfterPreparationAndCleanup() throws Exception {
+    void unchangedAccessesRecheckPoliciesAndServiceDefinition() throws Exception {
         var client = new FakeClient();
-        var backend = lifecycleBackend(client);
-        var desired = lifecycleState();
-        backend.apply(desired);
-        var pending = backend.prepareTransaction(desired, desired);
-        var replacement = (ObjectNode) client.policies.getFirst().deepCopy();
-        replacement.put("id", 999);
-        client.policies.clear();
-        client.policies.add(replacement);
-        pending.apply();
+        var backend = new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client);
+        var store = new InMemoryUnitStore();
+        var engine = new UnitEngine("dev", store);
+        var inputs = List.of(new Declaration<>("one", lifecycleState()));
+        assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+        int reads = client.policyReads;
+        assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+        assertTrue(client.policyReads > reads);
+        reads = client.policyReads;
+
+        var definition = (ObjectNode) client.getServiceDefinition("ozone");
+        definition.withArray("accessTypes").addObject().put("name", "write");
+        client.definition = definition;
+        assertEquals(UnitEngine.Status.APPLIED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+        assertTrue(client.policyReads > reads);
+        var confirmed = store.load("dev", "ozone");
+        reads = client.policyReads;
+        definition.withArray("accessTypes").remove(0);
+        assertEquals(UnitEngine.Status.FAILED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+        assertEquals(confirmed, store.load("dev", "ozone"));
+        assertEquals(reads, client.policyReads);
         assertEquals(1, client.policies.size());
-        assertEquals(999, client.policies.getFirst().path("id").asLong());
-        backend.prepareTransaction(desired, PactState.empty()).apply();
+    }
+
+    @Test
+    void serviceUnitRejectsChangedDefinitionBeforeCreatingUsers() throws Exception {
+        var client = new FakeClient();
+        var backend = new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client);
+        var engine = new UnitEngine("dev", new InMemoryUnitStore());
+        var inputs = List.of(new Declaration<>("one", lifecycleState()));
+        var result = engine.reconcile(backend, inputs, () -> client.definition = MAPPER.createObjectNode());
+        assertEquals(UnitEngine.Status.FAILED, result.getFirst().status());
+        assertTrue(client.existingUsers.isEmpty() && client.policies.isEmpty());
+    }
+
+    @Test
+    void serviceUnitReleasesAdoptedServiceAfterLostCreate() throws Exception {
+        var client = new FakeClient();
+        var backend = new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client);
+        var store = new InMemoryUnitStore();
+        var engine = new UnitEngine("dev", store);
+        var inputs = List.of(new Declaration<>("one", lifecycleState()), new Declaration<>("two", lifecycleState()));
+        assertTrue(engine.reconcile(backend, List.of(), () -> {}).isEmpty());
+        var preview = engine.preview(backend, inputs).getFirst().report().orElseThrow();
+        assertEquals(1, preview.lines().filter(line -> line.startsWith("create policy ")).count());
+        assertTrue(client.existingUsers.isEmpty() && client.policies.isEmpty());
+        client.failAfterCreate = true;
+        assertEquals(UnitEngine.Status.FAILED, engine.reconcile(backend, inputs, () -> {}).getFirst().status());
+        assertEquals(1, client.policies.size());
+        var retry = new UnitEngine("dev", store);
+        assertEquals(UnitEngine.Status.RELEASED, retry.reconcile(backend, List.of(), () -> {}).getFirst().status());
+        assertTrue(client.policies.isEmpty());
+        assertEquals(UnitEngine.Status.APPLIED, retry.reconcile(backend, inputs, () -> {}).getFirst().status());
+        assertEquals(UnitEngine.Status.APPLIED, retry.reconcile(backend, inputs.subList(1,2), () -> {}).getFirst().status());
+        client.serviceId++;
+        assertThrows(io.github.pactproject.spi.BackendException.class,
+                () -> retry.reconcile(backend, List.of(), () -> {}));
+        assertEquals(1, client.policies.size());
+        client.serviceId--;
+        assertEquals(UnitEngine.Status.RELEASED, retry.reconcile(backend, List.of(), () -> {}).getFirst().status());
+        assertTrue(client.policies.isEmpty());
+        assertTrue(store.load("dev", "ozone").isEmpty());
+        assertEquals(Set.of("alice"), client.existingUsers);
+    }
+
+    @Test
+    void serviceUnitRemovesUndeclaredPoliciesDuringApplyAndRelease() throws Exception {
+        var client = new FakeClient();
+        var backend = new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client);
+        client.policies.add(MAPPER.createObjectNode().put("name", "foreign").put("id", 100).put("service", "ozone-cluster"));
+        var engine = new UnitEngine("dev", new InMemoryUnitStore());
+        var inputs = List.of(new Declaration<>("one", lifecycleState()));
+        var result = engine.reconcile(backend, inputs, () ->
+                assertTrue(client.existingUsers.isEmpty(), "No source checks inside an accepted unit"));
+        assertEquals(UnitEngine.Status.APPLIED, result.getFirst().status());
+        assertEquals(1, client.policies.size());
+        client.policies.add(MAPPER.createObjectNode().put("name", "extra").put("id", 101).put("service", "ozone-cluster"));
+        assertEquals(UnitEngine.Status.RELEASED, engine.reconcile(backend, List.of(), () -> {}).getFirst().status());
         assertTrue(client.policies.isEmpty());
     }
 
     @Test
-    void changedServiceDefinitionAfterPrepareFailsBeforeAnyPrincipalOrPolicyWrite() throws Exception {
+    void recreatedPolicyUsesCurrentPhysicalIdAfterPreviewAndCleanup() throws Exception {
         var client = new FakeClient();
         var backend = lifecycleBackend(client);
-        var pending = backend.prepareTransaction(PactState.empty(), lifecycleState());
+        var desired = lifecycleState();
+        backend.apply(desired);
+        backend.preview(desired);
+        var replacement = (ObjectNode) client.policies.getFirst().deepCopy();
+        replacement.put("id", 999);
+        client.policies.clear();
+        client.policies.add(replacement);
+        backend.apply(desired);
+        assertEquals(1, client.policies.size());
+        assertEquals(999, client.policies.getFirst().path("id").asLong());
+        backend.apply(PactState.empty());
+        assertTrue(client.policies.isEmpty());
+    }
+
+    @Test
+    void changedServiceDefinitionAfterPreviewFailsBeforeAnyPrincipalOrPolicyWrite() throws Exception {
+        var client = new FakeClient();
+        var backend = lifecycleBackend(client);
+        backend.preview(lifecycleState());
         client.definition = MAPPER.readTree("""
                 {"name":"ozone","resources":[{"name":"volume"}],"accessTypes":[]}
                 """);
-        assertThrows(io.github.pactproject.api.exception.BackendException.class, pending::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(lifecycleState()));
         assertTrue(client.policies.isEmpty());
         assertTrue(client.existingUsers.isEmpty());
     }
@@ -62,27 +154,16 @@ class RangerBackendTest {
         backend.apply(desired);
         var policy = client.policies.getFirst().deepCopy();
         client.existingUsers.clear();
-        var pending = backend.prepareTransaction(desired, desired);
+        backend.preview(desired);
         assertTrue(client.existingUsers.isEmpty(), "preparation must not recreate a principal");
-        pending.apply();
+        backend.apply(desired);
         assertTrue(client.existingUsers.contains("alice"));
         assertEquals(policy, client.policies.getFirst(), "Ensuring the missing principal must not rewrite matching policies");
     }
 
-    @Test
-    void replacedServiceTypeAfterPrepareRequiresRetryWithoutWrites() throws Exception {
-        var client = new FakeClient();
-        var pending = lifecycleBackend(client).prepareTransaction(PactState.empty(), lifecycleState());
-        client.serviceType = "kafka";
-        var failure = assertThrows(io.github.pactproject.api.exception.BackendException.class, pending::apply);
-        assertTrue(failure.getCause().getMessage().contains("service type changed"));
-        assertTrue(client.policies.isEmpty());
-        assertTrue(client.existingUsers.isEmpty());
-    }
-
-    private static RangerBackend lifecycleBackend(FakeClient client) {
-        return new RangerBackend("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
-                "sync", "secret", "ozone-cluster", 100), client);
+    private static UnitSession lifecycleBackend(FakeClient client) {
+        return new UnitSession(new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client));
     }
 
     private static PactState lifecycleState() {
@@ -93,14 +174,13 @@ class RangerBackendTest {
     @Test
     void recoveryCleansServiceWhenCurrentAndAgreedDeclarationsAreEmpty() throws Exception {
         var client = new FakeClient();
-        var backend = new RangerBackend("ozone", new RangerConfig(
-                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client);
+        var backend = new UnitSession(new RangerUnits("ozone", new RangerConfig(
+                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client));
         var attempted = new PactState(Set.of(new Access("alice", new Resource("ozone", Map.of("volume", "warehouse")),
                 Map.of("permissions", Value.object(Map.of("volume", Value.set(Set.of(Value.string("read")))))))));
         backend.apply(attempted);
-        var transaction = backend.prepareTransaction(PactState.empty(), PactState.empty(), Set.of(attempted));
         assertEquals(1, client.policies.size());
-        transaction.apply();
+        backend.apply(PactState.empty());
         assertTrue(client.policies.isEmpty());
     }
 
@@ -109,24 +189,22 @@ class RangerBackendTest {
     @Test
     void rejectsExplicitIdentitiesBeforePolicySynchronization() {
         var client = new FakeClient();
-        var backend = new RangerBackend("ozone", new RangerConfig(
-                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client);
+        var backend = new UnitSession(new RangerUnits("ozone", new RangerConfig(
+                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client));
         var desired = new PactState(Set.of(), Set.of(new io.github.pactproject.api.Identity(
                 "ozone", "alice", true, null, null, null)));
-        assertThrows(io.github.pactproject.api.exception.BackendFeatureNotImplementedException.class,
-                () -> backend.prepareTransaction(PactState.empty(), desired));
-        assertThrows(io.github.pactproject.api.exception.BackendFeatureNotImplementedException.class,
+        assertThrows(io.github.pactproject.spi.BackendException.class,
                 () -> backend.apply(desired));
         assertTrue(client.policies.isEmpty());
     }
 
     @Test
-    void rangerRollbackRestoresDeclarationInsteadOfExternalPolicies() throws Exception {
+    void finalRemovalAlsoClearsExternalDrift() throws Exception {
         FakeClient client = new FakeClient();
         client.policies.add(MAPPER.readTree("""
-                {"id":41,"name":"external-drift","policyLabels":["manual"]}
+                {"id":41,"name":"external-drift","service":"ozone-cluster","policyLabels":["manual"]}
                 """));
-        RangerBackend backend = new RangerBackend(
+        UnitSession backend = new UnitSession(new RangerUnits(
                 "ozone",
                 new RangerConfig(
                         URI.create("http://localhost:6080/service"),
@@ -136,7 +214,7 @@ class RangerBackendTest {
                         100
                 ),
                 client
-        );
+        ));
         PactState desired = new PactState(Set.of(
                 new Access(
                         "alice",
@@ -151,82 +229,62 @@ class RangerBackendTest {
                 )
         ));
 
-        BackendTransaction transaction = backend.prepareTransaction(
-                PactState.empty(),
-                desired
-        );
-        transaction.apply();
+        backend.apply(desired);
         assertEquals(1, client.policies.size());
 
-        transaction.rollback();
+        backend.apply(PactState.empty());
         assertEquals(0, client.policies.size());
     }
 
     @Test
-    void rollbackAndRetryConvergeAfterCreateSucceedsButResponseIsLost() throws Exception {
+    void retryConvergesAfterCreateSucceedsButResponseIsLost() throws Exception {
         var client = new FakeClient();
-        var backend = new RangerBackend("ozone", new RangerConfig(
-                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client);
+        var backend = new UnitSession(new RangerUnits("ozone", new RangerConfig(
+                URI.create("http://localhost:6080/service"), "sync", "secret", "ozone-cluster", 100), client));
         var target = new Resource("ozone", Map.of("volume", "warehouse"));
         Map<String, Value> permissions = Map.of("permissions", Value.object(Map.of(
                 "volume", Value.set(Set.of(Value.string("read"))))));
         var previous = new PactState(Set.of(new Access("alice", target, permissions)));
         var desired = new PactState(Set.of(new Access("bob",
                 new Resource("ozone", Map.of("volume", "new-warehouse")), permissions)));
-        backend.prepareTransaction(PactState.empty(), previous).apply();
+        backend.apply(previous);
         String previousPolicy = client.policies.get(0).path("name").asText();
-        var transaction = backend.prepareTransaction(previous, desired);
+        backend.preview(desired);
         assertEquals(1, client.policies.size(), "Preparation must not write policies");
         client.failAfterCreate = true;
 
-        assertThrows(io.github.pactproject.api.exception.BackendException.class, transaction::apply);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> backend.apply(desired));
         assertEquals(2, client.policies.size(), "The server persisted the failed create");
-        transaction.rollback();
+        backend.apply(previous);
         assertEquals(List.of(previousPolicy), client.policies.stream()
                 .map(policy -> policy.path("name").asText()).toList());
-        backend.prepareTransaction(previous, desired).apply();
+        backend.apply(desired);
         assertEquals(1, client.policies.size());
         assertTrue(!previousPolicy.equals(client.policies.get(0).path("name").asText()));
         assertEquals("bob", client.policies.get(0).path("policyItems").get(0).path("users").get(0).asText());
     }
 
     @Test
-    void backendUsesManagedOnlyScopeWhenConfigured() throws Exception {
-        FakeClient client = new FakeClient();
-        client.policies.add(MAPPER.readTree("""
-                {"id":1,"name":"hand-written","policyLabels":["manual"]}
-                """));
-        RangerBackend backend = new RangerBackend(
-                "ozone",
-                new RangerConfig(
-                        URI.create("http://localhost:6080/service"),
-                        "sync",
-                        "secret",
-                        "ozone-cluster",
-                        100,
-                        true
-                ),
-                client
-        );
-        PactState desired = new PactState(Set.of(
-                new Access(
-                        "alice",
-                        new Resource("ozone", Map.of("volume", "warehouse")),
-                        Map.of(
-                                "permissions",
-                                Value.object(Map.of(
-                                        "volume",
-                                        Value.set(Set.of(Value.string("read")))
-                                ))
-                        )
-                )
-        ));
-
-        backend.prepareTransaction(PactState.empty(), desired).apply();
-
-        assertEquals(2, client.policies.size());
-        assertTrue(client.policies.stream().anyMatch(policy ->
-                policy.path("name").asText().equals("hand-written")));
+    void oldLabelOnlyCheckpointCannotAuthorizeFullServiceCleanup() throws Exception {
+        var client = new FakeClient();
+        var backend = new RangerUnits("ozone", new RangerConfig(URI.create("http://localhost:6080/service"),
+                "sync", "secret", "ozone-cluster", 100), client);
+        var store = new InMemoryUnitStore();
+        var engine = new UnitEngine("dev", store);
+        var inputs = List.of(new Declaration<>("one", lifecycleState()));
+        engine.reconcile(backend, inputs, () -> {});
+        String key = "service/42/all/ozone/ozone-cluster";
+        var checkpoint = store.load("dev", "ozone").get(key);
+        store.release("dev", "ozone", key, checkpoint.revision());
+        store.put("dev", "ozone", key.replace("/all/", "/managed/"), 0, checkpoint.state());
+        var previous = store.load("dev", "ozone");
+        int reads = client.policyReads;
+        var restarted = new UnitEngine("dev", store);
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> restarted.preview(backend, inputs));
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> restarted.reconcile(backend, List.of(), () -> {}));
+        assertEquals(previous, store.load("dev", "ozone"));
+        assertEquals(reads, client.policyReads);
+        assertEquals(1, client.policies.size());
     }
 
     private static final class FakeClient implements RangerClient {
@@ -235,6 +293,9 @@ class RangerBackendTest {
         private boolean failAfterCreate;
         private JsonNode definition;
         private String serviceType = "ozone";
+        private long serviceId = 42;
+        private int policyReads;
+        @Override public Service getService(String name) { return new Service(serviceId, getServiceType(name), "guid-" + serviceId); }
         private final Set<String> existingUsers = new java.util.HashSet<>();
 
         @Override
@@ -271,6 +332,7 @@ class RangerBackendTest {
 
         @Override
         public List<JsonNode> getPolicies(String serviceName, int pageSize) {
+            policyReads++;
             return List.copyOf(policies);
         }
 

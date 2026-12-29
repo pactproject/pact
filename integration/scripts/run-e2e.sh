@@ -1,6 +1,21 @@
 #!/bin/sh
 set -eu
 
+require_empty_ranger_service() {
+    policies=$(curl -fsS \
+        -u "$PACT_IT_RANGER_USERNAME:$PACT_IT_RANGER_PASSWORD" \
+        "$PACT_IT_RANGER_BASE_URL/public/v2/api/service/$PACT_IT_RANGER_SERVICE_NAME/policy")
+    printf '%s' "$policies" | jq -e 'type == "array" and length == 0' >/dev/null || {
+        echo "Ranger E2E requires an empty service" >&2
+        exit 1
+    }
+}
+
+# Only the disposable Compose HDFS fixture may start with generated policies.
+if [ "$PACT_IT_RANGER_SERVICE_NAME" != "pact-it-hdfs" ]; then
+    require_empty_ranger_service
+fi
+
 login_response=$(curl -fsS -X POST "$PACT_IT_ARTIFACT_KEEPER_URL/api/v1/auth/login" \
     -H 'Content-Type: application/json' \
     --data "$(jq -n \
@@ -22,12 +37,5 @@ printf '%s' "$permissions" | jq -e '.pagination.total == 0' >/dev/null || {
     exit 1
 }
 
-policies=$(curl -fsS \
-    -u "$PACT_IT_RANGER_USERNAME:$PACT_IT_RANGER_PASSWORD" \
-    "$PACT_IT_RANGER_BASE_URL/public/v2/api/service/$PACT_IT_RANGER_SERVICE_NAME/policy")
-printf '%s' "$policies" | jq -e \
-    '[.[] | select((.policyLabels // []) | index("managed"))] | length == 0' >/dev/null || {
-    echo "Ranger E2E managed policies remain after cleanup" >&2
-    exit 1
-}
+require_empty_ranger_service
 echo "PACT E2E apply and verified cleanup succeeded"

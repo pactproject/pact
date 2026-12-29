@@ -26,7 +26,9 @@ def main():
         if not condition:
             errors.append(message)
 
-    require(re.fullmatch(r"[1-9][0-9]*", version), "PACT version must be a positive integer without leading zeroes")
+    # Documentation CI checks development builds too. Publishing always supplies a release number.
+    pattern = r"[1-9][0-9]*(?:-SNAPSHOT)?" if len(sys.argv) == 1 else r"[1-9][0-9]*"
+    require(re.fullmatch(pattern, version), "Expected an integer release or a development snapshot outside publishing")
     require(len(sys.argv) <= 2, "Usage: check-release.py [release-number]")
     if len(sys.argv) == 2:
         require(sys.argv[1] == version, f"Requested release {sys.argv[1]!r} differs from Maven version {version!r}")
@@ -47,7 +49,8 @@ def main():
             if artifact not in versions:
                 continue
             declared = dependency.findtext("version")
-            resolved = {"${pact.api.version}": api, "${project.version}": own_version}.get(declared, declared)
+            resolved = {"${pact.api.version}": api, "${project.version}": own_version,
+                        "${project.parent.version}": model.findtext("parent/version")}.get(declared, declared)
             expected = versions[artifact]
             require(resolved == expected, f"{name}: dependency {artifact} resolves to {resolved!r}, expected {expected!r}")
 
@@ -61,7 +64,7 @@ def main():
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print(f"PACT release {version}: Maven, shared dependencies, image and Helm versions aligned")
+    print(f"PACT {version}: Maven, shared dependencies, image and Helm versions aligned")
     return 0
 
 

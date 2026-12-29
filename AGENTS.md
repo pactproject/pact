@@ -22,8 +22,9 @@ These instructions cover both new backends and changes to existing plugins.
 
 ## Architecture
 
-- `pact-api` contains the shared state and plugin interfaces; `pact-core` routes
-  by configured backend ID and coordinates prepareTransaction/apply/compensation.
+- In PACT 14, `pact-api` contains the shared declarations and factories.
+  Backend plugins use `pact-spi`. Storage implements `pact-core-api`.
+  `pact-core` routes by configured ID and runs independent units.
 - `pact-app` validates configuration, loads plugins, creates clients, and runs
   either a snapshot provider or a long-running managed provider. Backend and
   provider factories are discovered through Java `ServiceLoader`.
@@ -45,16 +46,13 @@ These instructions cover both new backends and changes to existing plugins.
   The required default for all backends is `authoritative`; see the current
   backend scope and explicit compatibility modes below. Changes to defaults
   require documented migration, not an incidental documentation/refactor fix.
-- Preparation must not mutate external state. Core coordinates compensation;
-  rollback has the semantics of applying the previous agreed declarative state.
-  Backends may optimize restoration while preserving that result. Core calls
-  rollback only for applications that started, including the one that failed
-  partway through. Cross-service restoration is best effort, not an atomic
-  transaction; created identities can outlive grants.
+- Registration and preview are read-only. Validate before mutating each unit.
+  A failed unit can leave other units applied. Recover from the latest source
+  and live service state using the durable checkpoint described below.
 
 ## Shared state and provider contracts
 
-- `PactState` contains immutable sets of `Access` and `Identity`. An `Access`
+- `PactState` contains immutable sets of accesses, identities and resource scopes. An `Access`
   has one principal, a `Resource(backendId, target)` with string-valued target
   fields, and typed attributes from `api.value.Value`. Preserve backend-native
   hierarchies instead of flattening them into one resource string. Arrays of
@@ -64,11 +62,8 @@ These instructions cover both new backends and changes to existing plugins.
   state, ensure/create, passwords and removal; unsupported requests must not be
   silently accepted. An access principal and the credential PACT connects with
   have different responsibilities.
-- `Backend.validateIdentities` rejects non-empty identity declarations by
-  default with checked `BackendFeatureNotImplementedException`. Core calls it
-  before application; identity-capable plugins must explicitly implement this
-  validation. Ranger and Artifact Keeper reject explicit identities; their
-  existing access-driven principal ensure behavior remains supported.
+- Plugins validate supported identity features. Ranger, Grafana and Artifact
+  Keeper reject explicit identities. Preserve documented access-driven ensure.
 - Identity equality uses ensure, password source and version, not password
   plaintext. Preserve `withoutSecrets()` / `withoutPassword()` behavior.
   Use `SecretValue`, reveal it only at the client boundary, and do not retain
@@ -95,31 +90,17 @@ These instructions cover both new backends and changes to existing plugins.
   `backends: [id1, id2]`. The list expands to separate backend/principal
   identities with the same options and Secret reference; conflicts and
   ownership are checked after expansion. Preserve legacy singular input.
-- The controller reconciles aggregated state across resources, preserves the
-  last successful `status.lastAppliedSpec` on failure, restores it on startup,
-  and removes any legacy PACT finalizer it observes without waiting for backend
-  cleanup. Preserve other controllers' finalizers. DataAccess deletion requests
-  best-effort reconciliation of the remaining declarations. Preserve status snapshot
-  compatibility and unknown fields in the CRD when extending declarations.
-  Removing one declaration must retain access still requested by another.
-- Core groups both accesses and identities by backend ID, rejects unknown IDs,
-  and skips equal previous/desired states after a successful startup reconciliation.
-  The startup pass reconciles current declarations for every available participating
-  backend even when they equal restored state; restoration remains read-only.
-  If a rejected DataAccess has an agreed snapshot, retain that snapshot. Defer a
-  backend when the retained snapshot cannot be prepared safely, and retry it
-  once the required reference is available.
-  Only IDs present in previous or desired state or retained recovery scope
-  participate; an unused configured backend is not sent an empty state at startup.
-  Kubernetes can opt into periodic forced reconciliation with
-  `reconciliation-interval-millis` (default 0/disabled). It reads current source
-  and Secrets and runs serially with events; never reapply cached successful
-  declarations instead of current source. Forced passes bypass equality but
-  preserve participating scope and prepare/apply/compensation.
-  Periodic reads use current declarations for healthy resources and retain only
-  the agreed declarations needed for failed or deferred resources.
-  Successful transitions retain secret-free applied state; failed
-  transitions do not advance it. Restore is startup-only.
+- The controller builds the aggregate from a complete current LIST. Never
+  translate read failures into an empty aggregate. Preserve blocked instances.
+  Source changes supersede the pass at unit boundaries. Retry failures even
+  after the last declaration is gone. Check `pact-kubernetes/README.md` for
+  Secret polling, periodic reconciliation and finalizer handling.
+- Only publish localized errors in `status.errors`, guarded by UID and generation.
+  Preserve legacy snapshot fields without using them as input. Use opaque
+  origins in the SPI. Keep Kubernetes types out of core and backend plugins.
+- For preview, overlay deletes and upserts before compiling the proposed
+  aggregate. Return secret-free display text with known changes and warnings.
+  Keep SQL formatting inside PostgreSQL. Never execute preview text.
 
 ## Designing and implementing a backend
 
@@ -138,11 +119,9 @@ Before coding, record the following contract in the module README and tests:
    pagination, timeouts, retry semantics, concurrency/consistency limits and
    whether a single writer is required. Do not assume writes are safe to retry
    after a lost response or that an incomplete catalog means an empty scope.
-5. Validation and write ordering, failure reporting, and transaction recovery:
-   how rollback restores previous agreed declarations, which cleanup scope
-   must be retained, and whether snapshots help optimize the implementation.
-   Document irreversible effects; snapshots are not mandatory and must not
-   replace the previous agreed declaration as the restoration target.
+5. Validation and write ordering, failure reporting and recovery. Describe
+   the stable key, checkpoint format, cleanup authority, irreversible effects
+   and verification after interrupted application.
 
 Implementation rules:
 
@@ -169,101 +148,38 @@ Implementation rules:
   targets where supported, retaining all physical permission IDs without a
   deleted display-name lookup. Catalog failures or incomplete reads are not
   deletion. Document safe failure if ownership/type/scope is unknown, reference
-  changes across prepare/apply/rollback, and actual repair triggers. Cover B12
+  changes across preview, apply and retry, and actual repair triggers. Cover B12
   in TESTING.md; external recreation alone does not imply periodic drift repair.
 - Keep external SDK types and transport/SQL construction in adapters; expose
   domain values to compilers and synchronizers. Quote SQL identifiers, bind
   values where supported, and encode URL components safely. Never use fuzzy
   lookup, schema-fallback writes or swallowed read errors as recovery.
-- Surface operational failures as `BackendException` (normally
-  `ValidationException` or `BackendOperationException`) with a useful safe
-  cause. Core's compensation catches `BackendException`; an unchecked adapter
-  failure can bypass that path. Sanitize nested errors and request bodies too.
+- Surface operational failures as `spi.BackendException` with an operator-safe
+  message. Only attach origins to diagnostics safe for those sources.
 - Release persistent resources through `Backend.close()`; close must not revoke
   grants or delete identities. The application closes backends before unloading
   plugins and cleans up already-created clients on later initialization failure.
   A factory must release resources it allocates if its own construction fails.
 
-## Transactions and compensation
+## Unit execution and recovery
 
-- After rollback failure, the next reconciliation applies the current source
-  declaration even if it equals the previous agreed state or is empty. Core
-  retains secret-free states from every uncertain transition as cleanup scope;
-  do not replace the desired target with those states or merge their grants into
-  desired permissions. Failed compensation, deferred reconciliation, and
-  explicit forced reconciliation override the equality shortcut.
-- `prepareTransaction(previous, desired, recoveryStates)` must remain read-only
-  and retain recovery scopes for both application and its compensation. The API
-  default explicitly rejects non-empty recovery scopes unless a plugin supports
-  them. Global-scope plugins may delegate to ordinary preparation; scoped plugins
-  must include attempted databases/users/default-privilege scopes and assignments.
-- Recovery context currently lives only in core memory. It is not written to
-  Kubernetes status or persisted for filesystem runs; process restart loses it.
-  Successful application or compensation clears the relevant context. Never
-  claim restart recovery of failed compensation without implementing persistence.
-- Startup recovery reconciles the current declaration, rather than resuming an
-  interrupted rollback. Kubernetes applies the full aggregate of current active
-  specs before informer events, using successful status snapshots as previous
-  state. Failed startup reconciliation must be retried even if state is equal.
-  Repair is limited to scopes recoverable from current/restored declarations and
-  backend configuration; attempted scopes or original object owners known only
-  to a lost process cannot be reconstructed. Do not claim complete crash recovery
-  or introduce a dependency on in-memory snapshots for restart correctness.
-- Retain `Backend.prepareTransaction(previous, desired)` and `BackendTransaction` with
-  `apply()` / `rollback()` as the plugin contract. Core decides when to apply
-  and compensate, maintains the previous successful state, and controls order.
-  A plugin restores only its own documented scope when core invokes rollback;
-  it must not orchestrate recovery of other backends.
-- The preparation method was renamed from `prepare` to `prepareTransaction`.
-  Rebuild plugins that override the old method against the updated API and
-  migrate their overrides/call sites; do not deploy old plugin binaries with
-  this API and assume their custom preparation will still be dispatched.
-- `prepareTransaction` returns a transaction, not just a validation result. It may perform
-  read-only validation, reference resolution and planning. Detectable errors
-  should stop the transition before any backend writes, but successful
-  preparation does not guarantee successful apply: references, authorization
-  or availability can change and writes can fail partway through. Never create
-  accounts, update passwords or alter grants during preparation.
-- The default `prepareTransaction` defers `apply(desired)` and implements rollback through
-  `apply(previous)`. Simple plugins may use this mechanism when `apply` fully
-  and idempotently reconciles their scope and retains enough context to remove
-  partially applied changes. Backends may optimize the rollback implementation,
-  but it must have the same reconciliation result as applying previous state,
-  within the documented scope and irreversible-side-effect limitations.
-- Reapplying previous desired state restores the previous agreed declaration;
-  it need not reproduce every external change made since that declaration.
-  An actual-state snapshot is not mandatory. Override `prepareTransaction` for explicit
-  cleanup scope, read-only preflight validation, or optimized restoration.
-  Snapshots can assist planning, but arbitrary pre-call external state is not
-  the restoration target. Ranger reapplies compiled previous policies;
-  PostgreSQL vNext reapplies previous direct grants and explicit owners only
-  in attempted databases within confirmed current scope. Elasticsearch uses
-  its ordinary synchronizer on the reversed transition.
-- Core prepares every changed backend before applying any, in deterministic
-  backend-ID order. If preparation fails, no apply has started and no rollback
-  runs. A failing prepareTransaction must leave no mutations or leaked resources of its own.
-- Before invoking a transaction's apply, core records it as started. On apply
-  failure, core rolls back only started transactions in reverse order,
-  including the failing transaction: writes may have partially succeeded or
-  their success response may have been lost. Prepared but unstarted
-  transactions are never rolled back by core.
-- Retain previous and attempted target scopes for restoration within the
-  backend's documented write boundary. When vNext PostgreSQL moves a final
-  database reference from A to B, leave A untouched and restore previous
-  policy in attempted B if its reference remains current. Backends that
-  authorize cleanup from previous state may need both scopes.
-  `apply(previous)` alone can omit attempted scopes, so pass them explicitly
-  to the transaction where recovery requires them.
-- Keep plans, snapshots and apply progress isolated per transaction; do not
-  depend on mutable working state left by a different call. Test recovery
-  after partial apply and retry; verify optimized recovery against previous
-  agreed state rather than assuming a snapshot is an equivalent substitute.
-- Define startup history explicitly: filesystem history is process-local;
-  Kubernetes restores successful declarations from status. An initially empty
-  history is not evidence of an initially empty external service. Restoration
-  cannot undo unknown old passwords; retained created accounts and other
-  irreversible effects must be documented. The default prepareTransaction does not
-  validate or resolve desired state until apply; do not claim otherwise.
+- Read `pact-core/README.md`, `pact-store/README.md` and `docs/run-14.ru.md`.
+  Use one writer per physical scope. Check backend type, physical binding and
+  format before interpreting a checkpoint. Do not silently adopt replacements.
+- Register every previous unit key exactly once, including cleanup. Only
+  active or previously participating backends may receive empty-state cleanup.
+  A complete input with no declarations differs from an unavailable source.
+- Use `SimpleUnit` when participation alone suffices for recovery. Otherwise
+  use a typed, versioned, secret-free `Unit<S>` checkpoint. Resolve references,
+  then call `context.begin(state)` once before the first mutation, including
+  for a no-op adoption. Retain every binding needed after a partial write.
+- Verify the outcome before returning the checkpoint or Optional.empty(). Release only after
+  cleanup. Recover after restart or a lost response by reconciling the latest
+  declarations. Never replay a checkpoint as desired grants. Do not compensate
+  successful peers. A detected shared store failure stops the pass.
+- Recheck live state on every participating pass, even for equal declarations.
+  Equal checkpoints can skip persistence. Preview cannot begin writes.
+  Both snapshot and managed application modes require the PostgreSQL store.
 
 ## Adding a plugin to the distribution
 
@@ -296,8 +212,7 @@ Implementation rules:
   behavior for the supported version; keep compatibility logic in its adapter.
   Do not change shared providers to compensate for one plugin's wire format.
 - Keep module docs, provider examples, fixtures and version references aligned.
-  Test final-declaration removal and restart recovery when previous state or
-  persisted status determines revocation scope.
+  Test final-declaration removal and restart recovery from accepted checkpoints.
 
 ## Compatibility and configuration
 
@@ -306,9 +221,9 @@ Implementation rules:
 - Load the configured service's type and ServiceDef; derive resource hierarchy,
   recursive support, privilege names, masks and row filters from that definition.
   Backend ID need not equal ServiceDef type. Do not add service-name allow-lists.
-- Default scope is every policy in the configured service. `managed-only: true`
-  limits reconciliation/snapshots to the `managed` label; handle name collisions
-  without adopting unrelated policies. Missing policy users are ensured with
+- Ranger v14 reconciles all policies in the configured service. Reject the
+  removed label-only option. Labels never restrict updates or cleanup.
+  Missing policy users are ensured with
   random passwords that are neither retained nor logged; users survive cleanup.
 - Preserve allow/deny, `dataMask`, `rowFilter`, recursive target flags,
   conditions, validity schedules and override semantics. See its compiler tests
@@ -318,14 +233,12 @@ Implementation rules:
 ### PostgreSQL
 
 - Read `pact-postgresql/SPEC.ru.md` for the PostgreSQL policy contract.
-- Authoritative direct ACL and ownership scope is the union of exact database
-  references in current source declarations. Require a superuser connection.
-  A database with zero object matches, users or privileges still participates.
-  Removing the last reference releases the database with its current ACLs and
-  owners. Previous and attempted references do not reauthorize writes, including
-  during compensation. A missing current database blocks preparation. Check
-  physical cluster/database identities and confirm current Kubernetes source
-  before starting database writes. Use one writer per physical scope.
+- Require a superuser and verify physical cluster and database identities.
+  Exact database references participate even with no matches or grants.
+  Removing the last reference reconciles a tracked database to empty,
+  including manual and PUBLIC direct non-owner ACLs and tracked schema
+  defaults. Keep roles, owners, memberships and untracked defaults. A missing
+  or replaced database blocks release. Verify commit before forgetting scope.
 - Support database/schema/table/column, sequence and routine siblings, and
   foreign-data wrappers and servers. Parse `*`, `?`, and escapes for object
   names. Database, principal, and `owner` values remain exact. Exact routines
@@ -333,24 +246,22 @@ Implementation rules:
   An unmatched exact or pattern selector contributes no grants. Unknown
   required roles and incomplete catalogs block writes. Ancestor grants
   derived from a rule apply only along fully matched paths.
-- Include direct ACLs across grantors and `PUBLIC` in the documented database
-  scope. Reject the obsolete `reconciliation-mode` and
-  `preserve-default-public-privileges` keys and active `defaultPrivileges`
-  rules. Keep native default ACLs unchanged. Reconcile their materialized
-  direct grants normally. Keep dblink user mapping and foreign server creation
-  outside the plugin. `rowPolicy` remains unsupported.
+- Include direct ACLs across grantors and PUBLIC. Schema `defaultPrivileges`
+  manage native defaults and direct grants for the creator's matching objects.
+  Infer the projected schema owner unless creator is explicit. Exact grants
+  replace derived rights per path and grantee. Wildcards add rights.
+  Confirm OIDs before clearing old categories in the same transaction.
+  Follow `pact-postgresql/README.md` for unsupported fields and dblink setup.
 - Object ownership is opt-in through `access.ownership: [schema, table, ...]`
   (filesystem: `attributes.ownership`). The principal is the requested owner.
   Resolve canonical objects, role references, conflicts and owned-sequence
   dependencies before identity writes. Owner-filtered restrictions must
   remain stable against projected ownership. Apply owners before reconciling
   ACLs against the resulting owners. Removing ownership leaves the owner in
-  place. Compensation reapplies explicitly declared previous owners in the
-  current attempted scope. First assignments can survive compensation.
-  Keep native dependent sequence behavior and avoid recursive adoption.
+  place. Preserve native dependent sequences and avoid recursive adoption.
 - Identities can ensure roles independently of grants and rotate Secret-backed
   passwords. Existing role attributes stay unchanged; accounts are not dropped.
-  Identity changes precede grants and are not reversed by grant compensation.
+  Identity changes precede grants and can survive database failures.
   JDBC reconciliation is atomic per database, not across databases. Check actual
   ACL results: successful SQL execution alone does not prove a grant took effect.
 - Explicit Kubernetes `spec.identities[].roleMemberships` manages direct role
@@ -359,8 +270,8 @@ Implementation rules:
   memberships within scope. The optional `role-membership-allowlist` limits both
   grants and revokes; with the key omitted, all direct memberships of an opted-in
   identity participate across grantors. Preserve alternate inheritance paths and
-  protect dependent grants outside the transition. Reapply previous explicit
-  membership during compensation only for members included in attempted writes.
+  protect dependent grants outside the transition. Omitting a previously
+  managed identity leaves its memberships in place.
 
 ### Artifact Keeper
 
@@ -399,13 +310,12 @@ Implementation rules:
   `roles`. Validate privilege and role references before writes. Never edit
   referenced shared/built-in role definitions or manage built-in users.
 - Elasticsearch defaults to `authoritative`, removing undeclared assignments only for users in
-  previous/desired access or identity scope. Identity-only ensure must work;
+  current access, identity or accepted checkpoint scope. Identity-only ensure must work;
   generated passwords are creation-only and must not reset manual passwords.
   Private CA configuration must retain hostname verification and remain local
   to the backend client. Release persistent client resources on shutdown.
-- Explicit `managed` preserves foreign role assignments for compatibility;
-  removing previously declared role assignments still revokes them. Keep the
-  connecting administrative user outside authoritative identity/access scope.
+- Reject the removed `managed` mode. Keep the connecting administrative user
+  outside authoritative identity/access scope.
 - Generated roles are deterministic per backend ID/principal with verified
   ownership metadata; reject collisions. Union direct grants and existing role
   assignments, preserve user profile/enabled fields, and never delete accounts.
@@ -420,7 +330,7 @@ Implementation rules:
   correlation, timings, truthful counts and credential masking. Backend-specific
   details belong in plugin logs; core supplies common lifecycle events.
 - Lost-response/partial-write recovery and retry are required backend scenarios,
-  including recovery to the latest source declaration after failed rollback.
+  including recovery to the latest source declaration after failed writes.
   Test completeness for every catalog the plugin reads, not merely pagination:
   later-page errors, duplicates, malformed envelopes, inconsistent totals and
   premature termination must fail before writes. Native SQL/SDK catalogs need
@@ -435,18 +345,14 @@ Implementation rules:
 - Run focused compiler, resolver, client, and backend tests for changed behavior:
   `mvn -B -pl <changed-modules> -am test`. Run `mvn -B test` for shared changes.
 - Cover name/ID equivalence, ambiguity and missing references before writes,
-  pagination, idempotency, revocation, and partial-failure compensation.
+  pagination, idempotency, revocation, and partial-failure recovery.
 - Compiler/model tests cover invalid and unsupported fields, hierarchy,
   privilege combinations, backend-ID mismatch and deterministic aggregation.
   Diff tests cover create/update/delete/no-op, empty state, duplicates, ownership
   collisions, scope boundaries and each optional preservation mode.
-- Recovery tests cover read-only preparation, failure in a later prepareTransaction,
-  absence of rollback calls for unstarted transactions, partial writes/lost responses,
-  retries, cleanup across old/attempted scopes, irreversible identities and
-  password rotations. Preserve snapshot-isolation tests where the current
-  implementation still uses snapshots. Use fake clients to assert
-  absence of writes on validation failure; use real services for semantics a
-  fake cannot establish. Test core coordination when changing shared contracts.
+- Recovery tests cover read-only preview, partial writes, lost responses,
+  retries with the latest source, restart, cleanup, checkpoint failures,
+  successful peers and irreversible identity or password changes.
 - Adapter/config/plugin tests cover request/response mapping, pagination,
   authentication, errors/timeouts, SQL/URL handling, secret redaction, defaults,
   ServiceLoader discovery and client shutdown/initialization failure cleanup.
@@ -457,10 +363,8 @@ Implementation rules:
   PostgreSQL, and Elasticsearch. Distinguish it from focused Artifact Keeper IT.
   Ranger scenarios verify its API/ServiceDefs without running the four target
   applications. Full Maven live-suite runs also include Kubernetes tests.
-- Filesystem E2E uses the same application instance throughout. For PostgreSQL
-  vNext it verifies that releasing the last reference retains ACLs and that
-  an explicit in-scope empty policy revokes managed grants. Other participating
-  backends exercise their documented empty-state cleanup.
+- Exercise final-reference cleanup using accepted checkpoints. PostgreSQL
+  revokes managed grants on release and retains identities and owners.
   The Compose filesystem E2E covers Ranger, Artifact Keeper, PostgreSQL and
   Elasticsearch. Elasticsearch checks real read/write enforcement, a privilege
   update, an unrelated index boundary, empty-state revocation and generated-role
@@ -472,7 +376,7 @@ Implementation rules:
   integration CRD; never substitute a user's working Kubernetes cluster.
 - Current-profile enforcement tests use independent TCP peers for CIDR checks,
   real artifact downloads for project boundaries, and a one-shot HTTP fault
-  after a successful write for compensation. Artifact-only grants in 1.11.1
+  after a successful write for recovery. Artifact-only grants in 1.11.1
   do not satisfy the repository download gate; preserve that distinction.
 - Update module documentation and tests together. State what was executed and
   what was skipped; do not claim enforcement that was only tested through CRUD.

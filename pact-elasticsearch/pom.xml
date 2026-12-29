@@ -7,13 +7,31 @@
     <parent>
         <groupId>io.github.pactproject</groupId>
         <artifactId>pact</artifactId>
-        <version>13</version>
+        <version>14</version>
     </parent>
 
     <artifactId>pact-elasticsearch</artifactId>
     <version>1.0.0</version>
 
     <dependencies>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-spi</artifactId>
+            <version>${project.parent.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-core</artifactId>
+            <version>${pact.api.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.github.pactproject</groupId>
+            <artifactId>pact-core</artifactId>
+            <version>${pact.api.version}</version>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>co.elastic.clients</groupId>
             <artifactId>elasticsearch-java</artifactId>

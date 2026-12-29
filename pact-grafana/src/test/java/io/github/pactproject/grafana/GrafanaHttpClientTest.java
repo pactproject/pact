@@ -1,5 +1,7 @@
 package io.github.pactproject.grafana;
 
+import io.github.pactproject.core.UnitSession;
+
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpExchange;
 import io.github.pactproject.grafana.api.GrafanaClientException;
@@ -81,6 +83,50 @@ class GrafanaHttpClientTest {
         client.replacePermissions(resource, List.of(GrafanaPermission.user(10, 2)));
         assertEquals(List.of("{\"items\":[{\"permission\":2,\"userId\":10}]}"), writes);
         assertTrue(requests.stream().anyMatch(request -> request.contains("type=dash-db&limit=2&page=2")));
+    }
+
+    @Test void cleanupRefreshesOnlyCandidateFolderChainsAndStillReadsEverySearchPage() throws Exception {
+        routes.put("/proxy/api/search", exchange -> {
+            var query = exchange.getRequestURI().getQuery();
+            if (query.contains("dash-db") || query.endsWith("page=3")) return new Reply(200, "[]");
+            return new Reply(200, query.endsWith("page=1") ? """
+                    [{"type":"dash-folder","uid":"root","title":"Root"},
+                     {"type":"dash-folder","uid":"child","title":"Child"}]
+                    """ : """
+                    [{"type":"dash-folder","uid":"other","title":"Other"},
+                     {"type":"dash-folder","uid":"peer","title":"Child"}]
+                    """);
+        });
+        for (String uid : List.of("root", "other", "child", "peer")) {
+            String title = switch (uid) { case "root" -> "Root"; case "other" -> "Other"; default -> "Child"; };
+            route("/proxy/api/folders/" + uid, """
+                    {"uid":"%s","title":"%s","parentUid":"%s"}
+                    """.formatted(uid, title, uid.equals("child") ? "root" : ""));
+            routes.put("/proxy/api/folders/" + uid + "/permissions", exchange -> new Reply(200, "[]"));
+        }
+        var backend = new UnitSession(new GrafanaUnits("monitoring", config(2, 1), client));
+        var desired = state(access("alice", Map.of("folder", "Root/Child"), "View"),
+                access("alice", Map.of("folderUid", "other"), "View"));
+        var grants = ConcurrentHashMap.<String>newKeySet();
+        for (String uid : List.of("child", "other")) {
+            routes.put("/proxy/api/folders/" + uid + "/permissions", exchange -> {
+                if (exchange.getRequestMethod().equals("POST")) {
+                    if (writes.getLast().equals("{\"items\":[]}")) grants.remove(uid);
+                    else grants.add(uid);
+                    return new Reply(200, "{\"message\":\"updated\"}");
+                }
+                return new Reply(200, grants.contains(uid) ? "[{\"userId\":10,\"permission\":1}]" : "[]");
+            });
+        }
+        backend.apply(desired);
+        assertEquals(Set.of("child", "other"), grants);
+        requests.clear();
+        backend.apply(io.github.pactproject.api.PactState.empty());
+        assertTrue(grants.isEmpty());
+        for (String uid : List.of("root", "other", "child", "peer")) {
+            assertEquals(2, Collections.frequency(requests, "GET /proxy/api/folders/" + uid), uid);
+        }
+        assertEquals(3, Collections.frequency(requests, "GET /proxy/api/search?type=dash-folder&limit=2&page=3"));
     }
 
     @Test void encodesUidPathSegmentsAndClearsWithAnEmptyItemsArray() throws Exception {
@@ -186,7 +232,7 @@ class GrafanaHttpClientTest {
         } finally { Thread.interrupted(); }
     }
 
-    @Test void malformedLaterAclPreventsEarlierAclWriteThroughBackend() {
+    @Test void malformedAclPreventsWritesToThatDashboard() {
         routes.put("/proxy/api/search", exchange -> {
             String query = exchange.getRequestURI().getQuery();
             return new Reply(200, query.contains("dash-folder") || query.contains("page=2") ? "[]"
@@ -195,7 +241,8 @@ class GrafanaHttpClientTest {
         route("/proxy/api/dashboards/uid/a/permissions", "[]");
         route("/proxy/api/dashboards/uid/z/permissions", "[{\"unexpected\":true}]");
         var desired = state(access("alice", Map.of("dashboardUid", "a"), "View"), access("alice", Map.of("dashboardUid", "z"), "View"));
-        assertThrows(io.github.pactproject.api.exception.BackendOperationException.class, () -> new GrafanaBackend("monitoring", client).apply(desired));
-        assertTrue(writes.isEmpty());
+        assertThrows(io.github.pactproject.spi.BackendException.class, () -> new UnitSession(new GrafanaUnits("monitoring", GrafanaConfig.from(java.util.Map.of("endpoint", "https://grafana.test", "org-id", "1", "token", "test")), client)).apply(desired));
+        assertTrue(requests.stream().anyMatch(r -> r.startsWith("POST /proxy/api/dashboards/uid/a/permissions")));
+        assertFalse(requests.stream().anyMatch(r -> r.startsWith("POST /proxy/api/dashboards/uid/z/permissions")));
     }
 }

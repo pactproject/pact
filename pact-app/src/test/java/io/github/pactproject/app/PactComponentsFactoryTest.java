@@ -1,6 +1,10 @@
 package io.github.pactproject.app;
 
 import io.github.pactproject.api.*;
+import io.github.pactproject.api.UnitStateProvider.*;
+import io.github.pactproject.spi.*;
+import io.github.pactproject.spi.Backend;
+import io.github.pactproject.core.InMemoryUnitStore;
 import io.github.pactproject.api.exception.StateProviderException;
 import io.github.pactproject.app.config.*;
 import io.github.pactproject.app.plugin.*;
@@ -25,23 +29,22 @@ import java.util.jar.JarOutputStream;
 import static org.junit.jupiter.api.Assertions.*;
 
 class PactComponentsFactoryTest {
+    private final PreviewCommand preview = new PreviewCommand(config -> new InMemoryUnitStore());
     @Test
-    void previewCommandUsesReadOnlyPluginsAndSuppressesIncompleteSql(@TempDir Path directory) throws Exception {
+    void previewCommandPrintsPluginTextInRegistrationOrder(@TempDir Path directory) throws Exception {
         try (var jar = new JarOutputStream(Files.newOutputStream(directory.resolve("preview.jar")))) {
             descriptor(jar, BackendFactory.class, PreviewBackendFactory.class);
             descriptor(jar, StateProviderFactory.class, PreviewProviderFactory.class);
         }
         Path config = directory.resolve("config.yaml");
         Files.writeString(config, """
+                stateStore: {installationId: test, jdbcUrl: "jdbc:postgresql://localhost/test", username: test, password: test}
                 stateProvider:
                   type: preview-test
                   config: {}
                 backends:
                   - id: analytics
                     type: preview-test
-                    config: {}
-                  - id: unused
-                    type: plugin-not-installed
                     config: {}
                 """);
         var json = new ObjectMapper();
@@ -50,17 +53,15 @@ class PactComponentsFactoryTest {
             var error = new ByteArrayOutputStream();
             String[] args = {config.toString(), directory.toString(), "analytics",
                     "--upsert", "proposed.yaml", "--delete", complete ? "ns/old" : "ns/incomplete"};
-            assertEquals(complete ? 0 : 1, PreviewCommand.run(args,
+            assertEquals(0, preview.run(args,
                     new PrintStream(output, true, StandardCharsets.UTF_8),
                     new PrintStream(error, true, StandardCharsets.UTF_8)));
             assertEquals("", error.toString(StandardCharsets.UTF_8));
             assertFalse(output.toString(StandardCharsets.UTF_8).contains("secret-contents"));
-            var report = json.readTree(output.toByteArray());
-            assertEquals("analytics", report.path("backendId").asText());
-            assertEquals("10", report.at("/source/currentResources/0/resourceVersion").asText());
-            assertFalse(report.path("observedAt").asText().isBlank());
-            assertEquals(complete, report.path("complete").asBoolean());
-            assertEquals(complete ? 1 : 0, report.path("sql").size());
+            var text = output.toString(StandardCharsets.UTF_8).replace("\r\n", "\n");
+            assertEquals(complete ? "=== analytics / db ===\nSELECT 1\n"
+                    : "=== analytics / policies ===\ndelete policy obsolete\nUnsupported effect\n"
+                    + "=== analytics / incomplete ===\nSELECT 1\n", text);
         }
     }
 
@@ -72,6 +73,7 @@ class PactComponentsFactoryTest {
         }
         Path config = directory.resolve("config.yaml");
         Files.writeString(config, """
+                stateStore: {installationId: test, jdbcUrl: "jdbc:postgresql://localhost/test", username: test, password: test}
                 stateProvider:
                   type: preview-test
                   config: {}
@@ -81,7 +83,7 @@ class PactComponentsFactoryTest {
                     config: {}
                 """);
         String token = "test-token-with-thirty-two-characters";
-        try (var service = PreviewHttpServer.start(0, config, directory, "analytics", token);
+        try (var service = new PreviewHttpServer(0, config, directory, "analytics", token, preview);
              var client = HttpClient.newHttpClient()) {
             var endpoint = URI.create("http://127.0.0.1:" + service.port() + "/v1/preview");
             var json = new ObjectMapper();
@@ -96,18 +98,23 @@ class PactComponentsFactoryTest {
             assertEquals(200, completed.statusCode());
             assertEquals("no-store", completed.headers().firstValue("Cache-Control").orElseThrow());
             var report = json.readTree(completed.body());
-            assertTrue(report.path("complete").asBoolean());
+            assertFalse(report.has("complete"));
+            assertFalse(report.has("sql"));
+            assertEquals("10", report.at("/source/currentResources/0/resourceVersion").asText());
+            assertFalse(report.path("observedAt").asText().isBlank());
             assertEquals("analytics", report.path("backendId").asText());
+            assertFalse(report.has("actual"));
+            assertFalse(report.has("desired"));
+            assertTrue(report.path("units").isObject());
             assertEquals("ns/proposed", report.at("/source/upserts/0").asText());
-            assertEquals("SELECT 1", report.at("/sql/0/statement").asText());
+            assertEquals("SELECT 1", report.at("/units/db/preview").asText());
             assertFalse(completed.body().contains("secret-contents"));
 
             var incomplete = postPreview(client, endpoint, token, body.replace("ns/old", "ns/incomplete"));
             assertEquals(200, incomplete.statusCode());
             report = json.readTree(incomplete.body());
-            assertFalse(report.path("complete").asBoolean());
-            assertTrue(report.path("sql").isEmpty());
-            assertEquals("Unsupported effect", report.at("/incompleteReasons/0").asText());
+            assertEquals("SELECT 1", report.at("/units/incomplete/preview").asText());
+            assertEquals("delete policy obsolete\nUnsupported effect", report.at("/units/policies/preview").asText());
 
             var malformed = postPreview(client, endpoint, token, "{\"upserts\":[\"C:/private.yaml\"]}");
             assertEquals(400, malformed.statusCode());
@@ -140,33 +147,14 @@ class PactComponentsFactoryTest {
     }
 
     @Test
-    void mainStillRunsWithTheOriginalTwoArguments(@TempDir Path directory) throws Exception {
-        try (var jar = new JarOutputStream(Files.newOutputStream(directory.resolve("provider.jar")))) {
-            descriptor(jar, StateProviderFactory.class, PreviewProviderFactory.class);
-        }
+    void refusesMissingStateStoreBeforeLoadingPlugins(@TempDir Path directory) throws Exception {
         Path config = directory.resolve("config.yaml");
-        Files.writeString(config, """
-                stateProvider:
-                  type: preview-test
-                  config:
-                    mode: one-shot
-                backends:
-                  - id: analytics
-                    type: preview-test
-                    config: {}
-                """);
-        try (var jar = new JarOutputStream(Files.newOutputStream(directory.resolve("backend.jar")))) {
-            descriptor(jar, BackendFactory.class, PreviewBackendFactory.class);
-        }
-        Main.main(new String[]{config.toString(), directory.toString()});
-
-        var output = new ByteArrayOutputStream();
-        var error = new ByteArrayOutputStream();
-        assertEquals(1, PreviewCommand.run(new String[]{config.toString(), directory.toString(), "analytics"},
-                new PrintStream(output, true, StandardCharsets.UTF_8),
-                new PrintStream(error, true, StandardCharsets.UTF_8)));
-        assertEquals(0, output.size());
-        assertTrue(error.toString(StandardCharsets.UTF_8).contains("Configured state provider does not support preview"));
+        Files.writeString(config, "stateProvider: {type: filesystem, config: {}}\nbackends: []\n");
+        var failure = assertThrows(PactApplicationException.class, () -> PactApplication.create(config, directory));
+        assertInstanceOf(PactConfigException.class, failure.getCause());
+        assertTrue(failure.getCause().getMessage().contains("stateStore"));
+        assertThrows(PactConfigException.class, () -> preview.observe(
+                new PreviewCommand.Options(config, directory, "analytics", List.of(), List.of())));
     }
 
     private static void descriptor(JarOutputStream jar, Class<?> service, Class<?> factory) throws Exception {
@@ -178,19 +166,32 @@ class PactComponentsFactoryTest {
     public static final class PreviewBackendFactory implements BackendFactory {
         public String type() { return "preview-test"; }
 
-        public Backend create(String id, Map<String, String> config) {
-            return new PreviewBackend() {
+        public Backend<PactState> create(String id, Map<String, String> config) {
+            return new Backend<>() {
                 public String id() { return id; }
-                public void apply(PactState state) { fail("preview attempted to apply"); }
-
-                public BackendPreview preview(PactState current, PactState proposed) {
-                    assertEquals(1, current.identities().size());
-                    assertNull(current.identities().iterator().next().password());
-                    assertEquals(1, proposed.resourceScopes().size());
-                    var sql = List.of(new BackendPreview.SqlStatement("db", "SELECT 1"));
-                    var reasons = proposed.resourceScopes().iterator().next().target().get("database").equals("db")
-                            ? List.<String>of() : List.of("Unsupported effect");
-                    return new BackendPreview(Map.of("db", List.of()), Map.of("db", List.of()), sql, reasons);
+                public String type() { return "preview-test"; }
+                public String scopeId() { return id; }
+                public void reconcile(List<Declaration<PactState>> input, Reconciliation context)
+                        throws io.github.pactproject.spi.BackendException {
+                    var state = input.getFirst().value();
+                    assertEquals(1, state.resourceScopes().size());
+                    var name = state.resourceScopes().iterator().next().target().get("database");
+                    if ("incomplete".equals(name)) {
+                        context.unit("policies", new SimpleUnit() {
+                            public boolean removing() { return false; }
+                            public String preview() {
+                                return "delete policy obsolete\nUnsupported effect";
+                            }
+                            public void synchronize(UnitContext<Presence> ignored) { fail("preview attempted to apply"); }
+                        });
+                    }
+                    context.unit(name, new SimpleUnit() {
+                        public boolean removing() { return false; }
+                        public String preview() {
+                            return "SELECT 1";
+                        }
+                        public void synchronize(UnitContext<Presence> ignored) { fail("preview attempted to apply"); }
+                    });
                 }
             };
         }
@@ -207,12 +208,12 @@ class PactComponentsFactoryTest {
         }
     }
 
-    private static final class TestPreviewProvider implements PreviewStateProvider, ManagedStateProvider {
+    private static final class TestPreviewProvider implements UnitStateProvider {
         public PactState load() { return fail("preview attempted a one-shot reconciliation"); }
-        public void start(StateReconciler reconciler) { fail("preview started controller"); }
+        public void startUnits(UnitStateProvider.Reconciler reconciler) { fail("preview started controller"); }
         public void close() {}
 
-        public PreviewStates preview(List<Path> upserts, List<String> deletes) throws StateProviderException {
+        public PreviewStates previewUnits(List<Path> upserts, List<String> deletes, Set<String> ids, Set<String> scopes) throws StateProviderException {
             assertEquals(1, upserts.size());
             Path upsert = upserts.getFirst();
             if (!upsert.equals(Path.of("proposed.yaml"))) {
@@ -226,14 +227,10 @@ class PactComponentsFactoryTest {
             if (deletes.contains("ns/failure")) {
                 throw new StateProviderException("Synthetic failure includes secret-contents", null);
             }
-            var identity = new Identity("analytics", "bob", true, "ns/secret", "1",
-                    new SecretValue("secret-contents"));
-            var other = new Identity("unused", "alice", true, null, null, null);
-            var current = new PactState(Set.of(), Set.of(identity, other));
             String database = deletes.equals(List.of("ns/old")) ? "db" : "incomplete";
             var proposed = new PactState(Set.of(), Set.of(),
                     Set.of(new Resource("analytics", Map.of("database", database))));
-            return new PreviewStates(current, proposed, List.of(new SourceResource("ns", "old", "10")));
+            return new PreviewStates(proposed, List.of(new SourceResource("ns", "old", "10")));
         }
     }
 
@@ -242,11 +239,13 @@ class PactComponentsFactoryTest {
         var closed = new ArrayList<String>();
         var backendFactory = new BackendFactory() {
             public String type() { return "test"; }
-            public Backend create(String id, Map<String, String> config) {
+            public Backend<PactState> create(String id, Map<String, String> config) {
                 if (id.equals("bad")) throw new IllegalArgumentException("Invalid backend configuration");
-                return new Backend() {
+                return new Backend<PactState>() {
                     public String id() { return id; }
-                    public void apply(PactState state) { }
+                    public String type() { return "test"; }
+                    public String scopeId() { return id; }
+                    public void reconcile(List<Declaration<PactState>> input, Reconciliation context) { }
                     public void close() { closed.add(id); }
                 };
             }
@@ -256,11 +255,11 @@ class PactComponentsFactoryTest {
             public StateProvider create(Map<String, String> config) { return PactState::empty; }
         };
         try (var plugins = new PluginSet(new URLClassLoader(new URL[0]), List.of(backendFactory), List.of(providerFactory))) {
-            var factory = new PactComponentsFactory(new PluginRegistry(plugins));
+            var registry = new PluginRegistry(plugins);
             var config = new PactConfig(new StateProviderConfig("test", Map.of()), List.of(
                     new BackendConfig("first", "test", Map.of()), new BackendConfig("second", "test", Map.of()),
                     new BackendConfig("bad", "test", Map.of())));
-            assertThrows(PactComponentsException.class, () -> factory.create(config));
+            assertThrows(IllegalArgumentException.class, () -> new UnitRuntime(config, registry, new InMemoryUnitStore()));
             assertEquals(List.of("second", "first"), closed);
         }
     }

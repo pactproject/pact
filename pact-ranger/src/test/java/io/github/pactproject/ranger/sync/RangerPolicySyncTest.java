@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,19 +20,79 @@ class RangerPolicySyncTest {
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     @Test
+    void rangerCanOmitEmptyItemGroupsAndRolesButNotMemberships() throws Exception {
+        var sync = new RangerPolicySync(new FakeClient(), "service", 20);
+        for (String field : List.of("policyItems", "denyPolicyItems", "dataMaskPolicyItems", "rowFilterPolicyItems")) {
+            var actual = desiredPolicy("policy").put("id", 1);
+            var item = actual.putArray(field).addObject();
+            item.putArray("users").add("alice");
+            var desired = actual.deepCopy();
+            var sent = (ObjectNode) desired.path(field).get(0);
+            sent.putArray("groups");
+            sent.putArray("roles");
+            assertTrue(sync.matches(List.of(actual), List.of(desired)), field);
+            for (String subject : List.of("groups", "roles")) {
+                item.putArray(subject).add("readers");
+                assertFalse(sync.matches(List.of(actual), List.of(desired)), field + " " + subject);
+                item.remove(subject);
+            }
+            assertTrue(sent.has("groups") && sent.has("roles"));
+        }
+    }
+
+    @Test
+    void authorizationExceptionsAndAdditionalResourcesAreReconciled() throws Exception {
+        for (String field : List.of("allowExceptions", "denyExceptions", "additionalResources")) {
+            FakeClient client = new FakeClient();
+            RangerPolicySync sync = new RangerPolicySync(client, "service", 20);
+            ObjectNode desired = desiredPolicy("policy");
+            ObjectNode actual = desired.deepCopy().put("id", 1);
+            if (field.equals("additionalResources")) {
+                actual.putArray(field).addObject().putObject("volume").putArray("values").add("other");
+            } else {
+                actual.putArray(field).addObject().putArray("users").add("alice");
+            }
+            client.policies.add(actual);
+            assertTrue(!sync.matches(sync.getPolicies(), List.of(desired)), field);
+            sync.synchronize(sync.getPolicies(), List.of(desired));
+            assertEquals(1, client.updated, field);
+            assertTrue(sync.matches(sync.getPolicies(), List.of(desired)), field);
+            actual = (ObjectNode) client.policies.getFirst().deepCopy();
+            actual.putArray(field);
+            assertTrue(sync.matches(List.of(actual), List.of(desired)), field);
+        }
+    }
+
+    @Test
+    void rejectsMissingOrForeignServiceBeforeAnyWrites() throws Exception {
+        for (String service : List.of("", "other")) {
+            FakeClient client = new FakeClient();
+            ObjectNode invalid = MAPPER.createObjectNode().put("id", 42).put("name", "foreign");
+            if (!service.isEmpty()) invalid.put("service", service);
+            client.policies.add(invalid);
+            RangerPolicySync sync = new RangerPolicySync(client, "service", 20);
+            assertThrows(IllegalArgumentException.class, sync::getPolicies);
+            assertThrows(IllegalArgumentException.class,
+                    () -> sync.synchronize(List.of(invalid), List.of(desiredPolicy("new"))));
+            assertTrue(client.operations.isEmpty());
+            assertEquals(0, client.created + client.updated + client.deleted);
+        }
+    }
+
+    @Test
     void defaultScopeReconcilesEveryPolicyInTheConfiguredService()
             throws Exception {
         FakeClient client = new FakeClient();
         client.policies.add(MAPPER.readTree("""
-                {"id":1,"name":"old-managed","policyLabels":["managed"]}
+                {"id":1,"name":"old-managed","service":"service","policyLabels":["managed"]}
                 """));
         client.policies.add(MAPPER.readTree("""
-                {"id":2,"name":"hand-written","policyLabels":["manual"]}
+                {"id":2,"name":"hand-written","service":"service","policyLabels":["manual"]}
                 """));
         RangerPolicySync sync = new RangerPolicySync(client, "service", 20);
         ObjectNode desired = desiredPolicy("new-managed");
 
-        List<JsonNode> snapshot = sync.getPoliciesInScope();
+        List<JsonNode> snapshot = sync.getPolicies();
         sync.synchronize(snapshot, List.of(desired));
 
         assertEquals(1, client.policies.size());
@@ -53,49 +114,18 @@ class RangerPolicySyncTest {
     }
 
     @Test
-    void managedOnlyOptInPreservesPoliciesWithoutManagedLabel()
-            throws Exception {
+    void updatesSameNamePolicyRegardlessOfLabel() throws Exception {
         FakeClient client = new FakeClient();
         client.policies.add(MAPPER.readTree("""
-                {"id":1,"name":"old-managed","policyLabels":["managed"]}
+                {"id":42,"name":"desired-policy","service":"service","policyLabels":["manual"]}
                 """));
-        client.policies.add(MAPPER.readTree("""
-                {"id":2,"name":"hand-written","policyLabels":["manual"]}
-                """));
-        RangerPolicySync sync =
-                new RangerPolicySync(client, "service", 20, true);
-        ObjectNode desired = desiredPolicy("new-managed");
-
-        List<JsonNode> snapshot = sync.getPoliciesInScope();
-        assertEquals(1, snapshot.size());
-        sync.synchronize(sync.getPolicies(), List.of(desired));
-
-        assertEquals(2, client.policies.size());
-        assertTrue(client.policies.stream()
-                .anyMatch(policy ->
-                        policy.path("name").asText().equals("hand-written")));
-        assertEquals(1, client.deleted);
-        assertEquals(1, client.created);
-    }
-
-    @Test
-    void managedOnlyOptInReportsNameCollisionWithUnmanagedPolicy()
-            throws Exception {
-        FakeClient client = new FakeClient();
-        client.policies.add(MAPPER.readTree("""
-                {"id":1,"name":"desired-policy","policyLabels":["manual"]}
-                """));
-        RangerPolicySync sync =
-                new RangerPolicySync(client, "service", 20, true);
-        ObjectNode desired = desiredPolicy("desired-policy");
-
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> sync.synchronize(sync.getPolicies(), List.of(desired))
-        );
-        assertEquals(1, client.policies.size());
-        assertEquals(0, client.deleted);
-        assertEquals(0, client.created);
+        var sync = new RangerPolicySync(client, "service", 20);
+        var desired = List.of(desiredPolicy("desired-policy"));
+        sync.synchronize(sync.getPolicies(), desired);
+        assertEquals(1, client.updated);
+        assertEquals(42, client.policies.getFirst().path("id").asLong());
+        assertEquals(0, client.deleted + client.created);
+        assertTrue(sync.matches(sync.getPolicies(), desired));
     }
 
     private static ObjectNode desiredPolicy(String name) throws Exception {

@@ -1,7 +1,6 @@
 package io.github.pactproject.app.plugin;
 
 import io.github.pactproject.api.BackendFactory;
-import io.github.pactproject.api.PactState;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -28,17 +27,21 @@ class PluginLoaderTest {
                 import java.util.Map;
                 public class ExampleFactory implements BackendFactory {
                     public String type() { return "example"; }
-                    public Backend create(String id, Map<String, String> config) {
-                        return new Backend() {
+                    public io.github.pactproject.spi.Backend<PactState> create(String id, Map<String, String> config) {
+                        return new io.github.pactproject.spi.Backend<PactState>() {
                             public String id() { return id; }
-                            public void apply(PactState state) { }
+                            public String type() { return "example"; }
+                            public String scopeId() { return id; }
+                            public void reconcile(java.util.List<io.github.pactproject.spi.Declaration<PactState>> input,
+                                                  io.github.pactproject.spi.Reconciliation context) {}
                         };
                     }
                 }
                 """);
         String api = Path.of(BackendFactory.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString();
         assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null,
-                "--enable-preview", "--release", "21", "-classpath", api,
+                "--enable-preview", "--release", "21", "-classpath", api + java.io.File.pathSeparator
+                        + Path.of(io.github.pactproject.spi.Backend.class.getProtectionDomain().getCodeSource().getLocation().toURI()),
                 "-d", classes.toString(), source.toString()));
         Path plugins = Files.createDirectory(directory.resolve("plugins"));
         try (var jar = new JarOutputStream(Files.newOutputStream(plugins.resolve("example.jar")))) {
@@ -60,8 +63,7 @@ class PluginLoaderTest {
                  var second = factory.create("warehouse", Map.of())) {
                 assertEquals("analytics", first.id());
                 assertEquals("warehouse", second.id());
-                first.prepareTransaction(PactState.empty(), PactState.empty()).apply();
-                second.apply(PactState.empty());
+                assertNotEquals(first.scopeId(), second.scopeId());
             }
         }
         Files.delete(plugins.resolve("example.jar")); // Closing releases the JAR on Windows.

@@ -18,6 +18,7 @@ class GrafanaConfigTest {
         assertEquals("grafana", factory.type());
         try (var backend = factory.create("custom-monitoring", Map.of("endpoint", "http://not-contacted.invalid", "token", "test", "org-id", "1"))) {
             assertEquals("custom-monitoring", backend.id());
+            assertEquals("grafana", backend.type());
         }
     }
 

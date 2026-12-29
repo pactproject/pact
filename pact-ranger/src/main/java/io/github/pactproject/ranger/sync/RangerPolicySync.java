@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.github.pactproject.ranger.api.RangerClient;
 import io.github.pactproject.ranger.api.RangerClientException;
 
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -19,6 +20,8 @@ import java.util.TreeMap;
 public final class RangerPolicySync {
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(RangerPolicySync.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final List<String> POLICY_ITEM_FIELDS = List.of(
+            "policyItems", "denyPolicyItems", "dataMaskPolicyItems", "rowFilterPolicyItems");
     private static final List<String> SEMANTIC_FIELDS = List.of(
             "name",
             "service",
@@ -33,6 +36,9 @@ public final class RangerPolicySync {
             "policyLabels",
             "policyItems",
             "denyPolicyItems",
+            "allowExceptions",
+            "denyExceptions",
+            "additionalResources",
             "dataMaskPolicyItems",
             "rowFilterPolicyItems",
             "conditions",
@@ -42,55 +48,50 @@ public final class RangerPolicySync {
     private final RangerClient client;
     private final String serviceName;
     private final int pageSize;
-    private final boolean managedOnly;
     private final String backendId;
 
     public RangerPolicySync(RangerClient client, String serviceName, int pageSize) {
-        this(client, serviceName, pageSize, false);
+        this(client, serviceName, pageSize, serviceName);
     }
 
-    public RangerPolicySync(RangerClient client, String serviceName, int pageSize, boolean managedOnly) {
-        this(client, serviceName, pageSize, managedOnly, serviceName);
-    }
-
-    public RangerPolicySync(RangerClient client, String serviceName, int pageSize, boolean managedOnly, String backendId) {
+    public RangerPolicySync(RangerClient client, String serviceName, int pageSize, String backendId) {
         this.client = client;
         this.serviceName = serviceName;
         this.pageSize = pageSize;
-        this.managedOnly = managedOnly;
         this.backendId = backendId;
     }
 
     public List<JsonNode> getPolicies()
             throws RangerClientException {
         List<JsonNode> policies = client.getPolicies(serviceName, pageSize);
-        return policies.stream()
-                .map(node -> (JsonNode) node.deepCopy())
-                .toList();
+        validateService(policies);
+        return List.copyOf(policies);
     }
 
-    public List<JsonNode> getPoliciesInScope()
-            throws RangerClientException {
-        return policiesInScope(getPolicies());
+    private record Diff(List<JsonNode> creates, List<Update> updates, List<JsonNode> deletes, Set<String> users) {}
+
+    public boolean matches(List<JsonNode> actual, List<? extends JsonNode> desired) {
+        var diff = diff(actual, desired);
+        return diff.creates().isEmpty() && diff.updates().isEmpty() && diff.deletes().isEmpty();
     }
 
-    private List<JsonNode> policiesInScope(List<JsonNode> policies) {
-        List<JsonNode> policiesInScope = policies
-                .stream()
-                .filter(policy -> !managedOnly || isManaged(policy))
-                .toList();
-        indexByName(policiesInScope);
-        return policiesInScope;
+    public String preview(List<JsonNode> actual, List<? extends JsonNode> desired) {
+        var diff = diff(actual, desired);
+        var changes = new ArrayList<String>();
+        diff.creates().forEach(p -> changes.add("create policy " + p.path("name").asText()));
+        diff.updates().forEach(u -> changes.add("update policy " + u.policy().path("name").asText()));
+        diff.deletes().forEach(p -> changes.add("delete policy " + p.path("name").asText()));
+        if (!diff.users().isEmpty()) {
+            changes.add("Ranger may create missing users for " + diff.users().size() + " referenced principals");
+        }
+        return String.join("\n", changes);
     }
 
-    public void synchronize(
-            List<JsonNode> actual,
-            List<? extends JsonNode> desired
-    ) throws RangerClientException {
+    private Diff diff(List<JsonNode> actual, List<? extends JsonNode> desired) {
+        validateService(actual);
         Map<String, JsonNode> actualByName =
-                indexByName(policiesInScope(actual));
+                indexByName(actual);
         Map<String, JsonNode> desiredByName = indexByName(desired);
-        rejectUnmanagedNameCollisions(actual, desiredByName);
         List<JsonNode> creates = new ArrayList<>();
         List<Update> updates = new ArrayList<>();
         List<JsonNode> deletes = new ArrayList<>();
@@ -108,6 +109,7 @@ public final class RangerPolicySync {
 
         for (Map.Entry<String, JsonNode> entry : actualByName.entrySet()) {
             if (!desiredByName.containsKey(entry.getKey())) {
+                requiredId(entry.getValue());
                 deletes.add(entry.getValue());
             }
         }
@@ -116,20 +118,34 @@ public final class RangerPolicySync {
         for (JsonNode policy : desired) {
             collectUsers(policy, users);
         }
-        for (String user : users) {
+        return new Diff(creates, updates, deletes, users);
+    }
+
+    private void validateService(List<JsonNode> policies) {
+        for (JsonNode policy : policies) {
+            if (!policy.path("service").isTextual() || !serviceName.equals(policy.path("service").asText())) {
+                throw new IllegalArgumentException("Ranger policy catalog contains a missing or unexpected service");
+            }
+        }
+    }
+
+    public void synchronize(List<JsonNode> actual, List<? extends JsonNode> desired)
+            throws RangerClientException {
+        var diff = diff(actual, desired);
+        for (String user : diff.users()) {
             log.debug("backend={} service={} action=ensure_user result=started principal={}", backendId, serviceName, user);
             client.ensureUser(user);
             log.debug("backend={} service={} action=ensure_user result=completed principal={}", backendId, serviceName, user);
         }
 
         log.info("backend={} service={} phase=diff planned_create={} planned_update={} planned_delete={}",
-                backendId, serviceName, creates.size(), updates.size(), deletes.size());
-        for (JsonNode create : creates) {
+                backendId, serviceName, diff.creates().size(), diff.updates().size(), diff.deletes().size());
+        for (JsonNode create : diff.creates()) {
             operation("create_policy", "started", create);
             client.createPolicy(asObject(stripServerFields(create)));
             operation("create_policy", "completed", create);
         }
-        for (Update update : updates) {
+        for (Update update : diff.updates()) {
             operation("update_policy", "started", update.policy());
             client.updatePolicy(
                     update.id(),
@@ -137,7 +153,7 @@ public final class RangerPolicySync {
             );
             operation("update_policy", "completed", update.policy());
         }
-        for (JsonNode delete : deletes) {
+        for (JsonNode delete : diff.deletes()) {
             operation("delete_policy", "started", delete);
             client.deletePolicy(requiredId(delete));
             operation("delete_policy", "completed", delete);
@@ -149,31 +165,8 @@ public final class RangerPolicySync {
                 action, result, io.github.pactproject.api.DiagnosticSanitizer.redact(policy.toString()));
     }
 
-    private void rejectUnmanagedNameCollisions(
-            List<JsonNode> actual,
-            Map<String, JsonNode> desiredByName)
-    {
-        if (!managedOnly) {
-            return;
-        }
-        for (JsonNode policy : actual) {
-            String name = policy.path("name").asText();
-            if (!isManaged(policy) && desiredByName.containsKey(name)) {
-                throw new IllegalArgumentException(
-                        "Desired Ranger policy name collides with an "
-                                + "unmanaged policy: " + name
-                );
-            }
-        }
-    }
-
     private static void collectUsers(JsonNode policy, Set<String> users) {
-        for (String field : List.of(
-                "policyItems",
-                "denyPolicyItems",
-                "dataMaskPolicyItems",
-                "rowFilterPolicyItems"
-        )) {
+        for (String field : POLICY_ITEM_FIELDS) {
             JsonNode items = policy.path(field);
             if (!items.isArray()) {
                 continue;
@@ -217,25 +210,36 @@ public final class RangerPolicySync {
                     continue;
                 }
             }
-            result.set(field, normalize(value));
+            result.set(field, normalize(value, POLICY_ITEM_FIELDS.contains(field)));
         }
         return result;
     }
 
-    private static JsonNode normalize(JsonNode node) {
+    private static JsonNode normalize(JsonNode node, boolean policyItems) {
         if (node.isObject()) {
             ObjectNode result = MAPPER.createObjectNode();
             List<String> names = new ArrayList<>();
             node.fieldNames().forEachRemaining(names::add);
             names.sort(String::compareTo);
             for (String name : names) {
-                result.set(name, normalize(node.get(name)));
+                result.set(name, normalize(node.get(name), false));
             }
             return result;
         }
         if (node.isArray()) {
             List<JsonNode> items = new ArrayList<>();
-            node.forEach(item -> items.add(normalize(item)));
+            for (var item : node) {
+                var normalized = normalize(item, false);
+                // Ranger 2.9 omits empty subject lists on read. Canonicalize before sorting.
+                if (policyItems && normalized instanceof ObjectNode object) {
+                    for (String field : List.of("groups", "roles")) {
+                        if (object.get(field) instanceof ArrayNode subjects && subjects.isEmpty()) {
+                            object.remove(field);
+                        }
+                    }
+                }
+                items.add(normalized);
+            }
             items.sort(Comparator.comparing(JsonNode::toString));
             ArrayNode result = MAPPER.createArrayNode();
             items.forEach(result::add);
@@ -277,19 +281,6 @@ public final class RangerPolicySync {
         return result;
     }
 
-    private static boolean isManaged(JsonNode policy) {
-        JsonNode labels = policy.path("policyLabels");
-        if (!labels.isArray()) {
-            return false;
-        }
-        for (JsonNode label : labels) {
-            if ("managed".equals(label.asText())) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static long requiredId(JsonNode policy) {
         JsonNode id = policy.get("id");
         if (id == null || !id.canConvertToLong() || id.asLong() < 1) {
@@ -305,6 +296,9 @@ public final class RangerPolicySync {
                 "policyLabels",
                 "policyItems",
                 "denyPolicyItems",
+                "allowExceptions",
+                "denyExceptions",
+                "additionalResources",
                 "dataMaskPolicyItems",
                 "rowFilterPolicyItems",
                 "conditions",
